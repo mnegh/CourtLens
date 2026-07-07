@@ -69,6 +69,17 @@ class Shot(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_now)
 
 
+class Rally(SQLModel, table=True):
+    id: str = Field(default_factory=_id, primary_key=True)
+    clip_id: str = Field(index=True, foreign_key="clip.id")
+    index: int  # rally order within the clip
+    start_frame: int
+    end_frame: int
+    winner: str | None = None  # near | far | None (unscored)
+    winner_source: str = "auto"  # auto (suggestion) | manual (user-confirmed)
+    created_at: datetime = Field(default_factory=_now)
+
+
 class Job(SQLModel, table=True):
     id: str = Field(default_factory=_id, primary_key=True)
     clip_id: str = Field(index=True, foreign_key="clip.id")

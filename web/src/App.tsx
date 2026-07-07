@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Clip, Job } from "./api";
 import AnalysisView from "./components/AnalysisView";
 import CalibrationCanvas from "./components/CalibrationCanvas";
+import ScorePanel from "./components/ScorePanel";
 
 function fmtDuration(s: number | null): string {
   if (s == null) return "–";
@@ -70,7 +71,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [tab, setTab] = useState<"video" | "calibrate" | "analysis">("video");
+  const [tab, setTab] = useState<"video" | "calibrate" | "analysis" | "score">(
+    "video",
+  );
   const fileInput = useRef<HTMLInputElement>(null);
 
   const selected = clips.find((c) => c.id === selectedId) ?? null;
@@ -188,6 +191,12 @@ export default function App() {
                   >
                     Analysis
                   </button>
+                  <button
+                    className={tab === "score" ? "tab active" : "tab"}
+                    onClick={() => setTab("score")}
+                  >
+                    Score
+                  </button>
                 </nav>
                 {tab === "video" && (
                   <>
@@ -215,6 +224,7 @@ export default function App() {
                     onJobStarted={() => setPollNonce((v) => v + 1)}
                   />
                 )}
+                {tab === "score" && <ScorePanel key={selected.id} clip={selected} />}
               </>
             )}
           </>

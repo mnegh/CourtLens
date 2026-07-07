@@ -13,7 +13,7 @@ from sqlmodel import select
 from courtlens.db import init_db, session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
-from courtlens.pipeline import ingest, render_fx, render_trail, tracking
+from courtlens.pipeline import ingest, rallies, render_fx, render_trail, tracking
 
 POLL_INTERVAL_S = 1.0
 
@@ -30,6 +30,7 @@ STAGES = {
     "detect_ball": _detect_ball,
     "build_track": tracking.run,
     "detect_events": events_stage.run,
+    "segment_rallies": rallies.run,
     "render_trail": render_trail.run,  # kept for re-render without events
     "render_fx": render_fx.run,
 }
@@ -38,7 +39,8 @@ STAGES = {
 CHAIN = {
     "detect_ball": "build_track",
     "build_track": "detect_events",
-    "detect_events": "render_fx",
+    "detect_events": "segment_rallies",
+    "segment_rallies": "render_fx",
 }
 
 # Clip.status to set when a stage finishes.

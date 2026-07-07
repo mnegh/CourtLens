@@ -355,6 +355,35 @@ main {
   stroke: #10141a;
   stroke-width: 0.06;
 }
+.score-header {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  margin: 10px 0;
+}
+.score-final {
+  font-size: 16px;
+  font-weight: 600;
+}
+.winner-toggle {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.winner-toggle .side {
+  background: #1a212b;
+  color: #8b95a5;
+  border: 1px solid #34404f;
+  border-radius: 5px;
+  padding: 2px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.winner-toggle .side.active {
+  background: #1d5c3a;
+  color: #e6e9ee;
+  border-color: #2c8a57;
+}
 .calib-result {
   font-size: 13px;
   color: #9fe8bd;

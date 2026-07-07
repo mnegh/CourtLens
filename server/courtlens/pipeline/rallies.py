@@ -1,0 +1,113 @@
+"""segment_rallies stage: group ball activity + events into rallies.
+
+A rally is a maximal span of ball activity: it opens with the first event (or
+sustained ball presence) after a quiet gap and closes at the last event before
+the next quiet gap.
+
+Winner suggestion is deliberately weak (single camera cannot judge double
+bounces or line calls): the side where the ball's LAST floor bounce landed
+loses the point. Confidence is low; the score editor UI is the real mechanism
+— suggestions are just a head start. Auto rallies are replaced on re-run;
+manually set winners are preserved by matching rally spans.
+"""
+
+import json
+from typing import Callable
+
+from sqlmodel import select
+
+from courtlens.config import clip_dir
+from courtlens.db import session
+from courtlens.db.models import Event, Rally
+
+QUIET_GAP_S = 2.0  # no ball & no events for this long ends a rally
+MIN_RALLY_EVENTS = 1
+NET_Y = 10.0  # padel court midline
+
+
+def segment(
+    points: list, events: list[dict], fps: float
+) -> list[dict]:
+    """events: [{frame, type, court_y?}] sorted. Returns rally dicts."""
+    if not events:
+        return []
+    gap_frames = int(QUIET_GAP_S * fps)
+
+    # Activity mask from ball presence, used to extend rally bounds
+    rallies: list[dict] = []
+    cur: list[dict] = [events[0]]
+    for ev in events[1:]:
+        if ev["frame"] - cur[-1]["frame"] > gap_frames:
+            rallies.append(_close(cur, points, fps))
+            cur = [ev]
+        else:
+            cur.append(ev)
+    rallies.append(_close(cur, points, fps))
+    return [r for r in rallies if r is not None]
+
+
+def _close(evs: list[dict], points: list, fps: float) -> dict | None:
+    if len(evs) < MIN_RALLY_EVENTS:
+        return None
+    start, end = evs[0]["frame"], evs[-1]["frame"]
+    # extend to surrounding ball presence (half a second margin)
+    margin = int(0.5 * fps)
+    s = start
+    while s > 0 and start - s < margin and s - 1 < len(points) and points[max(s - 1, 0)]:
+        s -= 1
+    e = end
+    while e + 1 < len(points) and e - end < margin and points[e + 1]:
+        e += 1
+
+    suggested = None
+    floor_bounces = [ev for ev in evs if ev["type"] == "floor_bounce"
+                     and ev.get("court_y") is not None]
+    if floor_bounces:
+        last = floor_bounces[-1]
+        # ball died on this side -> that side lost
+        suggested = "far" if last["court_y"] > NET_Y else "near"
+        suggested = {"near": "far", "far": "near"}[suggested]
+
+    return {"start_frame": s, "end_frame": e, "suggested_winner": suggested}
+
+
+def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
+    cdir = clip_dir(clip_id)
+    track = json.loads((cdir / "track.json").read_text())
+    with session() as s:
+        evs = [
+            {"frame": ev.frame, "type": ev.type, "court_y": ev.court_y}
+            for ev in s.exec(
+                select(Event).where(Event.clip_id == clip_id).order_by(Event.frame)
+            )
+        ]
+    on_progress(0.3)
+    new = segment(track["points"], evs, track["fps"])
+
+    with session() as s:
+        old = list(s.exec(select(Rally).where(Rally.clip_id == clip_id)))
+        # preserve manual winners when the rally span still roughly matches
+        manual: list[tuple[int, int, str]] = [
+            (r.start_frame, r.end_frame, r.winner)
+            for r in old
+            if r.winner is not None and r.winner_source == "manual"
+        ]
+        for r in old:
+            s.delete(r)
+        for i, rd in enumerate(new):
+            winner, source = rd["suggested_winner"], "auto"
+            for ms, me, mw in manual:
+                if abs(ms - rd["start_frame"]) < 60 and abs(me - rd["end_frame"]) < 60:
+                    winner, source = mw, "manual"
+                    break
+            s.add(
+                Rally(
+                    clip_id=clip_id, index=i,
+                    start_frame=rd["start_frame"], end_frame=rd["end_frame"],
+                    winner=winner, winner_source=source,
+                )
+            )
+        s.commit()
+    on_progress(1.0)
+    print(f"[segment_rallies] {clip_id}: {len(new)} rallies")
+    return {}

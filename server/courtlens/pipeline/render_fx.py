@@ -8,10 +8,12 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.db import session
-from courtlens.db.models import Event, Shot
+from courtlens.db.models import Event, Rally, Shot
 from courtlens.effects.impact import ImpactDrawer
 from courtlens.effects.renderer import render_video
+from courtlens.effects.scoreboard import ScoreboardDrawer
 from courtlens.effects.trail import TrailDrawer
+from courtlens.pipeline.scoring import score_timeline
 
 
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
@@ -22,6 +24,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     with session() as s:
         events = list(s.exec(select(Event).where(Event.clip_id == clip_id)))
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
+        rallies = list(
+            s.exec(
+                select(Rally).where(Rally.clip_id == clip_id).order_by(Rally.index)
+            )
+        )
 
     ev_dicts = []
     for ev in events:
@@ -39,9 +46,13 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     trail = TrailDrawer(points, track["segments"], track["width"])
     impact = ImpactDrawer(ev_dicts, shot_dicts, track["width"])
+    timeline = score_timeline([r.winner for r in rallies])
+    scoreboard = ScoreboardDrawer(
+        [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
+    )
 
     def draw(frame: np.ndarray, idx: int) -> np.ndarray:
-        return impact(trail(frame, idx), idx)
+        return scoreboard(impact(trail(frame, idx), idx), idx)
 
     render_video(cdir / "video.mp4", cdir / "render_fx.mp4", draw, on_progress)
     print(f"[render_fx] {clip_id}: done ({len(ev_dicts)} events, {len(shot_dicts)} shots)")

@@ -83,6 +83,29 @@ export interface ShotData {
   confidence: number;
 }
 
+export interface ScoreSnapshot {
+  points: Record<string, string>;
+  games: Record<string, number>;
+  sets: Record<string, number[]>;
+  tiebreak: boolean;
+  winner: string | null;
+}
+
+export interface RallyScore {
+  id: string;
+  index: number;
+  start_frame: number;
+  end_frame: number;
+  winner: "near" | "far" | null;
+  winner_source: "auto" | "manual";
+  score_after: ScoreSnapshot | null;
+}
+
+export interface ScoreData {
+  rallies: RallyScore[];
+  final: ScoreSnapshot | null;
+}
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
@@ -124,6 +147,16 @@ export const api = {
     fetch(`/api/clips/${id}/shots`).then((r) => json<ShotData[]>(r)),
   rerender: (id: string) =>
     fetch(`/api/clips/${id}/render`, { method: "POST" }).then((r) => json<Job>(r)),
+  getScore: (id: string, goldenPoint = true) =>
+    fetch(`/api/clips/${id}/score?golden_point=${goldenPoint}`).then((r) =>
+      json<ScoreData>(r),
+    ),
+  updateRally: (rallyId: string, winner: "near" | "far" | null) =>
+    fetch(`/api/rallies/${rallyId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ winner }),
+    }).then((r) => json<RallyScore>(r)),
   frameUrl: (id: string, t = 0) => `/api/clips/${id}/frame?t=${t}`,
   analyze: (id: string) =>
     fetch(`/api/clips/${id}/analyze`, { method: "POST" }).then((r) =>
