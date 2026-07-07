@@ -186,32 +186,42 @@ def _rts_smooth(points: list, segments: list, fps: float) -> None:
 
 def build_track(
     detections: list, width: int, fps: float
-) -> tuple[list, list, list]:
-    """Core logic, separated from file I/O for testability."""
+) -> tuple[list, list, list, list]:
+    """Core logic, separated from file I/O for testability.
+
+    Returns (smoothed points, segments, accepted mask, raw points) — raw =
+    gated + interpolated but NOT smoothed. Event detection needs the raw
+    kinks; smoothing rounds off exactly the bounce/hit signatures it looks for.
+    """
     points, segments = _associate(detections, width)
     accepted = [p is not None for p in points]
     _interpolate(points, segments)
+    raw = [None if p is None else np.array(p, copy=True) for p in points]
     _rts_smooth(points, segments, fps)
-    return points, segments, accepted
+    return points, segments, accepted, raw
 
 
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     raw = json.loads((cdir / "ball_raw.json").read_text())
     on_progress(0.1)
-    points, segments, accepted = build_track(
+    points, segments, accepted, points_raw = build_track(
         raw["detections"], raw["width"], raw["fps"]
     )
+
+    def ser(pts: list) -> list:
+        return [
+            [float(p[0]), float(p[1])] if p is not None else None for p in pts
+        ]
+
     (cdir / "track.json").write_text(
         json.dumps(
             {
                 "fps": raw["fps"],
                 "width": raw["width"],
                 "height": raw["height"],
-                "points": [
-                    [float(p[0]), float(p[1])] if p is not None else None
-                    for p in points
-                ],
+                "points": ser(points),
+                "points_raw": ser(points_raw),
                 "segments": segments,
                 "accepted": accepted,
             }

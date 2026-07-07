@@ -1,7 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, Clip, Job, TrackData } from "../api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, Clip, CourtSpec, EventData, Job, ShotData, TrackData } from "../api";
+import Minimap from "./Minimap";
 
-/** Analysis tab: run the pipeline, watch the trail render, debug the track. */
+const TYPE_LABEL: Record<string, string> = {
+  hit: "Hit",
+  floor_bounce: "Floor bounce",
+  wall_bounce: "Wall bounce",
+};
+const TYPE_COLOR: Record<string, string> = {
+  hit: "#4fc3ff",
+  floor_bounce: "#ffd23f",
+  wall_bounce: "#ff8c5a",
+};
+
+/** Analysis tab: run the pipeline, review FX render, edit events, see shots. */
 export default function AnalysisView({
   clip,
   jobs,
@@ -12,76 +24,179 @@ export default function AnalysisView({
   onJobStarted: () => void;
 }) {
   const [track, setTrack] = useState<TrackData | null>(null);
+  const [events, setEvents] = useState<EventData[]>([]);
+  const [shots, setShots] = useState<ShotData[]>([]);
+  const [spec, setSpec] = useState<CourtSpec | null>(null);
   const [frameIdx, setFrameIdx] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
-  const trailDone = jobs.some(
-    (j) => j.stage === "render_trail" && j.status === "done",
-  );
+  const fxDone = jobs.some((j) => j.stage === "render_fx" && j.status === "done");
+
+  const reload = useCallback(() => {
+    api.getTrack(clip.id).then(setTrack);
+    api.listEvents(clip.id).then(setEvents);
+    api.listShots(clip.id).then(setShots);
+  }, [clip.id]);
 
   useEffect(() => {
-    if (!busy) api.getTrack(clip.id).then(setTrack);
-  }, [clip.id, busy]);
+    api.courtSpec("padel").then(setSpec);
+  }, []);
+  useEffect(() => {
+    if (!busy) reload();
+  }, [busy, reload]);
 
-  const start = async () => {
+  const act = async (fn: () => Promise<unknown>, refreshJobs = false) => {
     setError(null);
     try {
-      await api.analyze(clip.id);
-      onJobStarted();
+      await fn();
+      if (refreshJobs) onJobStarted();
+      else reload();
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const stats = useMemo(() => {
-    if (!track) return null;
-    const total = track.points.length;
-    const detected = track.raw_detections.filter(Boolean).length;
-    const tracked = track.points.filter(Boolean).length;
-    return { total, detected, tracked, segments: track.segments.length };
-  }, [track]);
+  const bounces = useMemo(
+    () => events.filter((e) => e.type === "floor_bounce" && e.court_x != null),
+    [events],
+  );
 
   return (
     <div>
       {!busy && (
-        <button className="upload" style={{ width: "auto" }} onClick={start}>
-          {track ? "Re-run analysis" : "Analyze (ball tracking)"}
-        </button>
+        <div className="calib-actions" style={{ marginBottom: 12 }}>
+          <button className="primary" onClick={() => act(() => api.analyze(clip.id), true)}>
+            {track ? "Re-run analysis" : "Analyze (ball tracking)"}
+          </button>
+          {track && (
+            <button onClick={() => act(() => api.rerender(clip.id), true)}>
+              Re-render effects
+            </button>
+          )}
+        </div>
       )}
       {error && <p className="calib-error">{error}</p>}
 
-      {trailDone && (
+      {fxDone && (
+        <video src={api.fxVideoUrl(clip.id)} controls className="player" />
+      )}
+
+      {shots.length > 0 && (
         <>
-          <h3>Trail render</h3>
-          <video src={api.trailVideoUrl(clip.id)} controls className="player" />
+          <h3>Shots</h3>
+          <table className="shots-table">
+            <thead>
+              <tr><th>#</th><th>Frame</th><th>Speed</th><th>Confidence</th></tr>
+            </thead>
+            <tbody>
+              {shots.map((s, i) => (
+                <tr key={s.id} onClick={() => setFrameIdx(s.hit_frame)}>
+                  <td>{i + 1}</td>
+                  <td>{s.hit_frame}</td>
+                  <td>
+                    {s.speed_kmh != null
+                      ? `${s.speed_kmh.toFixed(0)} km/h`
+                      : s.speed_px_s != null
+                        ? `${s.speed_px_s.toFixed(0)} px/s (calibrate for km/h)`
+                        : "–"}
+                  </td>
+                  <td>{(s.confidence * 100).toFixed(0)}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </>
       )}
 
-      {track && stats && (
-        <>
-          <h3>Track debug</h3>
-          <p className="clip-details">
-            Ball detected in {stats.detected}/{stats.total} frames (
-            {Math.round((100 * stats.detected) / Math.max(stats.total, 1))}%),
-            tracked {stats.tracked} after gating/interpolation, {stats.segments}{" "}
-            segment{stats.segments === 1 ? "" : "s"}.
-          </p>
-          <DebugScrubber clip={clip} track={track} frameIdx={frameIdx} setFrameIdx={setFrameIdx} />
-        </>
+      {track && (
+        <div className="analysis-grid">
+          <div>
+            <h3>Track & events</h3>
+            <Scrubber
+              clip={clip}
+              track={track}
+              events={events}
+              frameIdx={frameIdx}
+              setFrameIdx={setFrameIdx}
+            />
+            <div className="event-add">
+              add event at frame {frameIdx}:{" "}
+              {Object.entries(TYPE_LABEL).map(([t, label]) => (
+                <button key={t} onClick={() => act(() => api.createEvent(clip.id, frameIdx, t))}>
+                  + {label}
+                </button>
+              ))}
+            </div>
+            <ul className="event-list">
+              {events.map((ev) => (
+                <li key={ev.id} className={ev.frame === frameIdx ? "current" : ""}>
+                  <span
+                    className="event-dot"
+                    style={{ background: TYPE_COLOR[ev.type] }}
+                  />
+                  <button className="linkish" onClick={() => setFrameIdx(ev.frame)}>
+                    f{ev.frame}
+                  </button>
+                  <select
+                    value={ev.type}
+                    onChange={(e) => act(() => api.updateEvent(ev.id, { type: e.target.value }))}
+                  >
+                    {Object.entries(TYPE_LABEL).map(([t, label]) => (
+                      <option key={t} value={t}>{label}</option>
+                    ))}
+                  </select>
+                  <span className="clip-details">
+                    {(ev.confidence * 100).toFixed(0)}%
+                    {ev.source === "manual" ? " ✎" : ""}
+                  </span>
+                  <button className="delete" onClick={() => act(() => api.deleteEvent(ev.id))}>
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <h3>Bounce map</h3>
+            {spec && (
+              <div className="bounce-map">
+                <Minimap spec={spec}>
+                  {bounces.map((b) => (
+                    <circle
+                      key={b.id}
+                      cx={b.court_x!}
+                      cy={b.court_y!}
+                      r={0.25}
+                      className="bounce-dot"
+                      opacity={b.frame === frameIdx ? 1 : 0.7}
+                    />
+                  ))}
+                </Minimap>
+              </div>
+            )}
+            {bounces.length === 0 && (
+              <p className="clip-details">
+                No located bounces yet — calibrate the clip to map bounces.
+              </p>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
 }
 
-function DebugScrubber({
+function Scrubber({
   clip,
   track,
+  events,
   frameIdx,
   setFrameIdx,
 }: {
   clip: Clip;
   track: TrackData;
+  events: EventData[];
   frameIdx: number;
   setFrameIdx: (v: number) => void;
 }) {
@@ -96,13 +211,29 @@ function DebugScrubber({
   }
   return (
     <div className="debug-scrub">
-      <input
-        type="range"
-        min={0}
-        max={n - 1}
-        value={frameIdx}
-        onChange={(e) => setFrameIdx(Number(e.target.value))}
-      />
+      <div className="scrub-wrap">
+        <input
+          type="range"
+          min={0}
+          max={n - 1}
+          value={frameIdx}
+          onChange={(e) => setFrameIdx(Number(e.target.value))}
+        />
+        <div className="event-ticks">
+          {events.map((ev) => (
+            <span
+              key={ev.id}
+              className="tick"
+              style={{
+                left: `${(100 * ev.frame) / Math.max(n - 1, 1)}%`,
+                background: TYPE_COLOR[ev.type],
+              }}
+              title={`${TYPE_LABEL[ev.type]} @ f${ev.frame}`}
+              onClick={() => setFrameIdx(ev.frame)}
+            />
+          ))}
+        </div>
+      </div>
       <span className="clip-details">
         frame {frameIdx} / {n - 1} ({t.toFixed(2)}s){" "}
         {raw ? `· raw conf ${raw[2].toFixed(2)}` : "· no detection"}
@@ -120,9 +251,6 @@ function DebugScrubber({
           <circle cx={smooth[0]} cy={smooth[1]} r={6} className="debug-smooth" />
         )}
       </svg>
-      <p className="clip-details">
-        red ring = raw detection · green dot = smoothed track · yellow = tail
-      </p>
     </div>
   );
 }

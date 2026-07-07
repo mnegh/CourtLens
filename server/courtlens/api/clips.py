@@ -104,6 +104,14 @@ def get_trail_video(clip_id: str) -> FileResponse:
     return FileResponse(path, media_type="video/mp4")
 
 
+@router.get("/{clip_id}/render/fx")
+def get_fx_video(clip_id: str) -> FileResponse:
+    path = clip_dir(clip_id) / "render_fx.mp4"
+    if not path.exists():
+        raise HTTPException(404, "fx render not ready")
+    return FileResponse(path, media_type="video/mp4")
+
+
 @router.get("/{clip_id}/jobs")
 def clip_jobs(clip_id: str) -> list[Job]:
     with session() as s:

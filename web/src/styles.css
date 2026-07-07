@@ -258,6 +258,103 @@ main {
   stroke-width: 2;
   opacity: 0.8;
 }
+.analysis-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  gap: 20px;
+  margin-top: 12px;
+}
+.shots-table {
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 6px 0 12px;
+}
+.shots-table th,
+.shots-table td {
+  padding: 4px 14px 4px 0;
+  text-align: left;
+  border-bottom: 1px solid #232a35;
+}
+.shots-table tbody tr {
+  cursor: pointer;
+}
+.shots-table tbody tr:hover {
+  background: #1a212b;
+}
+.scrub-wrap {
+  position: relative;
+  max-width: 960px;
+}
+.event-ticks {
+  position: relative;
+  height: 10px;
+}
+.tick {
+  position: absolute;
+  top: 0;
+  width: 4px;
+  height: 10px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+.event-add {
+  font-size: 13px;
+  color: #8b95a5;
+  margin: 6px 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.event-add button,
+.event-list select {
+  background: #1a212b;
+  color: #e6e9ee;
+  border: 1px solid #34404f;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.event-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: 13px;
+}
+.event-list li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 3px 4px;
+  border-radius: 4px;
+}
+.event-list li.current {
+  background: #223046;
+}
+.event-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.linkish {
+  background: none;
+  border: none;
+  color: #4fc3ff;
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+}
+.bounce-map .minimap {
+  width: 200px;
+}
+.bounce-dot {
+  fill: #ffd23f;
+  stroke: #10141a;
+  stroke-width: 0.06;
+}
 .calib-result {
   font-size: 13px;
   color: #9fe8bd;

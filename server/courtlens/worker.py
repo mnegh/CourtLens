@@ -12,7 +12,8 @@ from sqlmodel import select
 
 from courtlens.db import init_db, session
 from courtlens.db.models import Clip, Job
-from courtlens.pipeline import ingest, render_trail, tracking
+from courtlens.pipeline import events as events_stage
+from courtlens.pipeline import ingest, render_fx, render_trail, tracking
 
 POLL_INTERVAL_S = 1.0
 
@@ -28,22 +29,20 @@ STAGES = {
     "ingest": ingest.run,
     "detect_ball": _detect_ball,
     "build_track": tracking.run,
-    "render_trail": render_trail.run,
+    "detect_events": events_stage.run,
+    "render_trail": render_trail.run,  # kept for re-render without events
+    "render_fx": render_fx.run,
 }
 
 # Stage to auto-enqueue when one finishes.
 CHAIN = {
     "detect_ball": "build_track",
-    "build_track": "render_trail",
+    "build_track": "detect_events",
+    "detect_events": "render_fx",
 }
 
 # Clip.status to set when a stage finishes.
-STAGE_DONE_STATUS = {
-    "ingest": "ready",
-    "detect_ball": "ready",
-    "build_track": "ready",
-    "render_trail": "ready",
-}
+STAGE_DONE_STATUS = {stage: "ready" for stage in STAGES}
 
 
 def _claim_next_job() -> Job | None:

@@ -19,7 +19,7 @@ def test_smoothing_beats_raw_noise():
     rng = np.random.default_rng(1)
     truth = parabola()
     dets = [[x + rng.normal(0, 3), y + rng.normal(0, 3), 1.0] for x, y in truth]
-    points, segments, _ = build_track(dets, W, FPS)
+    points, segments, _, _raw = build_track(dets, W, FPS)
     assert len(segments) == 1
     errs_smooth, errs_raw = [], []
     for f, (tx, ty) in enumerate(truth):
@@ -35,7 +35,7 @@ def test_outliers_rejected():
     # Isolated glass-reflection style false positives, far off-track
     for f in (30, 55, 80):
         dets[f] = [dets[f][0] + 700, dets[f][1] - 400, 0.9]
-    points, segments, accepted = build_track(dets, W, FPS)
+    points, segments, accepted, _raw = build_track(dets, W, FPS)
     for f in (30, 55, 80):
         # Outlier must not survive as the accepted position: either the frame
         # was interpolated (close to truth) or left empty at segment edges.
@@ -49,7 +49,7 @@ def test_gaps_interpolated():
     dets: list = [[x, y, 1.0] for x, y in truth]
     for f in range(40, 44):  # 4-frame occlusion gap (≤ MAX_GAP)
         dets[f] = None
-    points, segments, _ = build_track(dets, W, FPS)
+    points, segments, _, _raw = build_track(dets, W, FPS)
     assert len(segments) == 1
     for f in range(40, 44):
         assert points[f] is not None
@@ -62,7 +62,7 @@ def test_long_gap_splits_segments():
     dets: list = [[x, y, 1.0] for x, y in truth]
     for f in range(50, 65):  # 15-frame gap: rally pause
         dets[f] = None
-    points, segments, _ = build_track(dets, W, FPS)
+    points, segments, _, _raw = build_track(dets, W, FPS)
     assert len(segments) == 2
     assert all(points[f] is None for f in range(50, 65))
 
@@ -79,7 +79,7 @@ def test_wall_bounce_reversal_survives():
         x += vx
         y += 1.5
     dets = [[px, py, 1.0] for px, py in pts]
-    points, segments, _ = build_track(dets, W, FPS)
+    points, segments, _, _raw = build_track(dets, W, FPS)
     kept = sum(1 for p in points if p is not None)
     assert kept >= 95  # nearly all frames survive
     # Post-bounce direction must be represented (positions decrease in x)

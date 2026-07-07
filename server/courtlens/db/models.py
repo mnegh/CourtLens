@@ -37,6 +37,38 @@ class Calibration(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_now)
 
 
+class Event(SQLModel, table=True):
+    """A moment in the rally: racket hit, floor bounce, wall bounce.
+
+    Auto-detected rows are replaced on re-analysis; manual rows persist and
+    become training data for the future learned event classifier.
+    """
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    clip_id: str = Field(index=True, foreign_key="clip.id")
+    frame: int
+    type: str  # hit | floor_bounce | wall_bounce
+    confidence: float = 1.0
+    source: str = "auto"  # auto | manual
+    # Court-plane position (meters) at the event frame, when calibrated
+    court_x: float | None = None
+    court_y: float | None = None
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Shot(SQLModel, table=True):
+    """Derived per-hit stats; recomputed whenever events change."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    clip_id: str = Field(index=True, foreign_key="clip.id")
+    hit_frame: int
+    frames_used: int
+    speed_px_s: float | None = None
+    speed_kmh: float | None = None  # None until the clip is calibrated
+    confidence: float = 0.0
+    created_at: datetime = Field(default_factory=_now)
+
+
 class Job(SQLModel, table=True):
     id: str = Field(default_factory=_id, primary_key=True)
     clip_id: str = Field(index=True, foreign_key="clip.id")

@@ -62,6 +62,27 @@ export interface TrackData {
   raw_detections: ([number, number, number] | null)[];
 }
 
+export interface EventData {
+  id: string;
+  clip_id: string;
+  frame: number;
+  type: "hit" | "floor_bounce" | "wall_bounce";
+  confidence: number;
+  source: "auto" | "manual";
+  court_x: number | null;
+  court_y: number | null;
+}
+
+export interface ShotData {
+  id: string;
+  clip_id: string;
+  hit_frame: number;
+  frames_used: number;
+  speed_px_s: number | null;
+  speed_kmh: number | null;
+  confidence: number;
+}
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
@@ -82,6 +103,27 @@ export const api = {
   },
   videoUrl: (id: string) => `/api/clips/${id}/video`,
   trailVideoUrl: (id: string) => `/api/clips/${id}/render/trail`,
+  fxVideoUrl: (id: string) => `/api/clips/${id}/render/fx`,
+  listEvents: (id: string) =>
+    fetch(`/api/clips/${id}/events`).then((r) => json<EventData[]>(r)),
+  createEvent: (id: string, frame: number, type: string) =>
+    fetch(`/api/clips/${id}/events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ frame, type }),
+    }).then((r) => json<EventData>(r)),
+  updateEvent: (eventId: string, patch: { frame?: number; type?: string }) =>
+    fetch(`/api/events/${eventId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }).then((r) => json<EventData>(r)),
+  deleteEvent: (eventId: string) =>
+    fetch(`/api/events/${eventId}`, { method: "DELETE" }),
+  listShots: (id: string) =>
+    fetch(`/api/clips/${id}/shots`).then((r) => json<ShotData[]>(r)),
+  rerender: (id: string) =>
+    fetch(`/api/clips/${id}/render`, { method: "POST" }).then((r) => json<Job>(r)),
   frameUrl: (id: string, t = 0) => `/api/clips/${id}/frame?t=${t}`,
   analyze: (id: string) =>
     fetch(`/api/clips/${id}/analyze`, { method: "POST" }).then((r) =>

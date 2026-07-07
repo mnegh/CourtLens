@@ -1,0 +1,109 @@
+"""Per-shot speed estimation.
+
+For each hit event, project the ball positions for the frames just after
+contact through the ground homography and robust-fit distance over time.
+Shots are derived data: recomputed whenever events change (auto-detection or
+manual edits). Without a calibration only px/s is reported.
+
+Honest limits (surfaced via confidence + the UI): the homography assumes the
+ball is on the ground plane; a ball 1-2 m high projects with parallax error,
+so absolute speeds carry ±10-25% error. Relative comparisons are much safer.
+"""
+
+import json
+
+import numpy as np
+from sqlmodel import select
+
+from courtlens.config import clip_dir
+from courtlens.court.calibrate import image_to_court
+from courtlens.db import session
+from courtlens.db.models import Calibration, Event, Shot
+
+POST_HIT_SKIP = 1  # frames after contact to skip (racket blur / direction settle)
+POST_HIT_WINDOW = 7  # frames used for the fit
+MIN_FIT_FRAMES = 3
+
+
+def _segment_of(frame: int, segments: list) -> tuple[int, int] | None:
+    for s, e in segments:
+        if s <= frame <= e:
+            return s, e
+    return None
+
+
+def compute_shots(clip_id: str) -> int:
+    """Recompute all Shot rows for a clip from its hit events. Returns count."""
+    cdir = clip_dir(clip_id)
+    track_file = cdir / "track.json"
+    if not track_file.exists():
+        return 0
+    track = json.loads(track_file.read_text())
+    points, segments, fps = track["points"], track["segments"], track["fps"]
+
+    h_ci = None
+    with session() as s:
+        cal = s.exec(
+            select(Calibration).where(Calibration.clip_id == clip_id)
+        ).first()
+        if cal:
+            h_ci = json.loads(cal.result_json)["h_court_from_image"]
+        hits = list(
+            s.exec(
+                select(Event)
+                .where(Event.clip_id == clip_id, Event.type == "hit")
+                .order_by(Event.frame)
+            )
+        )
+
+    shots = []
+    for hit in hits:
+        seg = _segment_of(hit.frame, segments)
+        if seg is None:
+            continue
+        f0 = hit.frame + POST_HIT_SKIP
+        f1 = min(hit.frame + POST_HIT_SKIP + POST_HIT_WINDOW, seg[1])
+        frames = [f for f in range(f0, f1 + 1) if f < len(points) and points[f]]
+        if len(frames) < MIN_FIT_FRAMES:
+            continue
+        px = np.array([points[f] for f in frames])
+        ts = np.array(frames, dtype=np.float64) / fps
+
+        def fit_speed(coords: np.ndarray) -> tuple[float, float]:
+            """Linear fit of cumulative path length vs time -> (speed, r2)."""
+            d = np.concatenate(
+                [[0.0], np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
+            )
+            a = np.vstack([ts - ts[0], np.ones_like(ts)]).T
+            (slope, _), res, *_ = np.linalg.lstsq(a, d, rcond=None)
+            ss_tot = float(((d - d.mean()) ** 2).sum())
+            r2 = 1.0 - float(res[0]) / ss_tot if len(res) and ss_tot > 0 else 0.0
+            return float(slope), max(0.0, min(1.0, r2))
+
+        speed_px, r2_px = fit_speed(px)
+        speed_kmh = None
+        conf = r2_px * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
+        if h_ci is not None:
+            court = image_to_court(h_ci, px)
+            speed_ms, r2_c = fit_speed(court)
+            speed_kmh = speed_ms * 3.6
+            conf = r2_c * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
+
+        shots.append(
+            Shot(
+                clip_id=clip_id,
+                hit_frame=hit.frame,
+                frames_used=len(frames),
+                speed_px_s=speed_px,
+                speed_kmh=speed_kmh,
+                confidence=round(conf, 3),
+            )
+        )
+
+    with session() as s:
+        for old in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
+            s.delete(old)
+        for shot in shots:
+            s.add(shot)
+        s.commit()
+    return len(shots)
