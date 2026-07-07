@@ -9,7 +9,9 @@ from sqlmodel import select
 from courtlens.config import clip_dir
 from courtlens.db import session
 from courtlens.db.models import Event, Rally, Shot
+from courtlens.court.spec import get_spec
 from courtlens.effects.impact import ImpactDrawer
+from courtlens.effects.minimap_pip import MinimapPip
 from courtlens.effects.renderer import render_video
 from courtlens.effects.scoreboard import ScoreboardDrawer
 from courtlens.effects.trail import TrailDrawer
@@ -50,9 +52,19 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     scoreboard = ScoreboardDrawer(
         [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
     )
+    spec = get_spec("padel")
+    minimap = MinimapPip(
+        spec.lines, spec.width, spec.length,
+        [
+            {"frame": ev.frame, "court_x": ev.court_x, "court_y": ev.court_y}
+            for ev in events
+            if ev.type == "floor_bounce"
+        ],
+        track["width"], track["height"],
+    )
 
     def draw(frame: np.ndarray, idx: int) -> np.ndarray:
-        return scoreboard(impact(trail(frame, idx), idx), idx)
+        return scoreboard(minimap(impact(trail(frame, idx), idx), idx), idx)
 
     render_video(cdir / "video.mp4", cdir / "render_fx.mp4", draw, on_progress)
     print(f"[render_fx] {clip_id}: done ({len(ev_dicts)} events, {len(shot_dicts)} shots)")

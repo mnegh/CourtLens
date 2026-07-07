@@ -79,7 +79,14 @@ export default function AnalysisView({
       {error && <p className="calib-error">{error}</p>}
 
       {fxDone && (
-        <video src={api.fxVideoUrl(clip.id)} controls className="player" />
+        <>
+          <video src={api.fxVideoUrl(clip.id)} controls className="player" />
+          <p>
+            <a className="linkish" href={api.fxVideoUrl(clip.id)} download={`${clip.original_name.replace(/\.[^.]+$/, "")}_fx.mp4`}>
+              ⬇ Download annotated video
+            </a>
+          </p>
+        </>
       )}
 
       {shots.length > 0 && (
@@ -87,7 +94,10 @@ export default function AnalysisView({
           <h3>Shots</h3>
           <table className="shots-table">
             <thead>
-              <tr><th>#</th><th>Frame</th><th>Speed</th><th>Confidence</th></tr>
+              <tr>
+                <th>#</th><th>Frame</th><th>Speed</th><th>Speed (3D fit)</th>
+                <th>Spin</th><th>Confidence</th>
+              </tr>
             </thead>
             <tbody>
               {shots.map((s, i) => (
@@ -100,6 +110,12 @@ export default function AnalysisView({
                       : s.speed_px_s != null
                         ? `${s.speed_px_s.toFixed(0)} px/s (calibrate for km/h)`
                         : "–"}
+                  </td>
+                  <td>{s.speed_kmh_3d != null ? `${s.speed_kmh_3d.toFixed(0)} km/h` : "–"}</td>
+                  <td>
+                    {s.spin && s.spin !== "unknown"
+                      ? `${s.spin}${s.spin_confidence != null ? ` (${Math.round(s.spin_confidence * 100)}%)` : ""}`
+                      : "–"}
                   </td>
                   <td>{(s.confidence * 100).toFixed(0)}%</td>
                 </tr>

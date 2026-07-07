@@ -65,6 +65,10 @@ class Shot(SQLModel, table=True):
     frames_used: int
     speed_px_s: float | None = None
     speed_kmh: float | None = None  # None until the clip is calibrated
+    # From the 3D physics fit (infer_spin): parallax-corrected speed + spin
+    speed_kmh_3d: float | None = None
+    spin: str | None = None  # topspin | backspin | flat | unknown
+    spin_confidence: float | None = None
     confidence: float = 0.0
     created_at: datetime = Field(default_factory=_now)
 

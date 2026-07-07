@@ -80,6 +80,9 @@ export interface ShotData {
   frames_used: number;
   speed_px_s: number | null;
   speed_kmh: number | null;
+  speed_kmh_3d: number | null;
+  spin: "topspin" | "backspin" | "flat" | "unknown" | null;
+  spin_confidence: number | null;
   confidence: number;
 }
 
