@@ -1,0 +1,110 @@
+export interface Clip {
+  id: string;
+  original_name: string;
+  status: "uploaded" | "ingesting" | "ready" | "error";
+  fps: number | null;
+  width: number | null;
+  height: number | null;
+  duration_s: number | null;
+  frame_count: number | null;
+  has_audio: boolean | null;
+  warning: string | null;
+  created_at: string;
+}
+
+export interface Job {
+  id: string;
+  clip_id: string;
+  stage: string;
+  status: "pending" | "running" | "done" | "error";
+  progress: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourtKeypoint {
+  id: string;
+  label: string;
+  xyz: [number, number, number];
+  priority: number;
+}
+
+export interface CourtSpec {
+  sport: string;
+  width: number;
+  length: number;
+  keypoints: CourtKeypoint[];
+  lines: [[number, number, number], [number, number, number]][];
+}
+
+export interface CalibrationData {
+  id: string;
+  clip_id: string;
+  sport: string;
+  points: Record<string, [number, number]>;
+  h_court_from_image: number[][];
+  h_image_from_court: number[][];
+  camera_matrix: number[][] | null;
+  camera_position: number[] | null;
+  pose_reproj_error_px: number | null;
+  point_errors_px: Record<string, number>;
+  overlay_lines: { points: [number, number][]; elevated: boolean }[];
+}
+
+export interface TrackData {
+  fps: number;
+  width: number;
+  height: number;
+  points: ([number, number] | null)[];
+  segments: [number, number][];
+  accepted: boolean[];
+  raw_detections: ([number, number, number] | null)[];
+}
+
+async function json<T>(res: Response): Promise<T> {
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+export const api = {
+  listClips: () => fetch("/api/clips").then((r) => json<Clip[]>(r)),
+  getClip: (id: string) => fetch(`/api/clips/${id}`).then((r) => json<Clip>(r)),
+  clipJobs: (id: string) =>
+    fetch(`/api/clips/${id}/jobs`).then((r) => json<Job[]>(r)),
+  deleteClip: (id: string) => fetch(`/api/clips/${id}`, { method: "DELETE" }),
+  uploadClip: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return fetch("/api/clips", { method: "POST", body: form }).then((r) =>
+      json<Clip>(r),
+    );
+  },
+  videoUrl: (id: string) => `/api/clips/${id}/video`,
+  trailVideoUrl: (id: string) => `/api/clips/${id}/render/trail`,
+  frameUrl: (id: string, t = 0) => `/api/clips/${id}/frame?t=${t}`,
+  analyze: (id: string) =>
+    fetch(`/api/clips/${id}/analyze`, { method: "POST" }).then((r) =>
+      json<Job>(r),
+    ),
+  getTrack: (id: string) =>
+    fetch(`/api/clips/${id}/track`).then((r) =>
+      r.status === 404 ? null : json<TrackData>(r),
+    ),
+  courtSpec: (sport: string) =>
+    fetch(`/api/court/${sport}`).then((r) => json<CourtSpec>(r)),
+  getCalibration: (clipId: string) =>
+    fetch(`/api/clips/${clipId}/calibration`).then((r) =>
+      r.status === 404 ? null : json<CalibrationData>(r),
+    ),
+  createCalibration: (
+    clipId: string,
+    sport: string,
+    points: Record<string, [number, number]>,
+  ) =>
+    fetch(`/api/clips/${clipId}/calibration`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sport, points }),
+    }).then((r) => json<CalibrationData>(r)),
+};

@@ -1,0 +1,127 @@
+import json
+import shutil
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from sqlmodel import select
+
+from courtlens.config import clip_dir
+from courtlens.db import session
+from courtlens.db.models import Clip, Job
+
+router = APIRouter(prefix="/api/clips", tags=["clips"])
+
+ALLOWED_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+
+
+@router.get("")
+def list_clips() -> list[Clip]:
+    with session() as s:
+        return list(s.exec(select(Clip).order_by(Clip.created_at.desc())))
+
+
+@router.get("/{clip_id}")
+def get_clip(clip_id: str) -> Clip:
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        return clip
+
+
+@router.post("", status_code=201)
+def upload_clip(file: UploadFile) -> Clip:
+    suffix = Path(file.filename or "clip.mp4").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(400, f"unsupported file type {suffix}")
+
+    clip = Clip(original_name=file.filename or "clip.mp4")
+    cdir = clip_dir(clip.id)
+    cdir.mkdir(parents=True, exist_ok=True)
+    with open(cdir / f"raw{suffix}", "wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    with session() as s:
+        clip.status = "ingesting"
+        s.add(clip)
+        s.add(Job(clip_id=clip.id, stage="ingest"))
+        s.commit()
+        s.refresh(clip)
+    return clip
+
+
+@router.get("/{clip_id}/video")
+def get_video(clip_id: str) -> FileResponse:
+    path = clip_dir(clip_id) / "video.mp4"
+    if not path.exists():
+        raise HTTPException(404, "video not ready")
+    return FileResponse(path, media_type="video/mp4")
+
+
+@router.post("/{clip_id}/analyze", status_code=202)
+def analyze_clip(clip_id: str) -> Job:
+    """Kick off the analysis chain: detect_ball -> build_track -> render_trail."""
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        if clip.status != "ready":
+            raise HTTPException(409, f"clip is {clip.status}, not ready")
+        active = s.exec(
+            select(Job).where(
+                Job.clip_id == clip_id,
+                Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
+            )
+        ).first()
+        if active:
+            raise HTTPException(409, f"job {active.stage} already {active.status}")
+        job = Job(clip_id=clip_id, stage="detect_ball")
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        return job
+
+
+@router.get("/{clip_id}/track")
+def get_track(clip_id: str) -> dict:
+    """Raw + smoothed ball track for the debug scrubber."""
+    cdir = clip_dir(clip_id)
+    track_f, raw_f = cdir / "track.json", cdir / "ball_raw.json"
+    if not track_f.exists():
+        raise HTTPException(404, "track not built yet")
+    track = json.loads(track_f.read_text())
+    raw = json.loads(raw_f.read_text()) if raw_f.exists() else {}
+    track["raw_detections"] = raw.get("detections", [])
+    return track
+
+
+@router.get("/{clip_id}/render/trail")
+def get_trail_video(clip_id: str) -> FileResponse:
+    path = clip_dir(clip_id) / "render_trail.mp4"
+    if not path.exists():
+        raise HTTPException(404, "trail render not ready")
+    return FileResponse(path, media_type="video/mp4")
+
+
+@router.get("/{clip_id}/jobs")
+def clip_jobs(clip_id: str) -> list[Job]:
+    with session() as s:
+        return list(
+            s.exec(
+                select(Job).where(Job.clip_id == clip_id).order_by(Job.created_at)
+            )
+        )
+
+
+@router.delete("/{clip_id}", status_code=204)
+def delete_clip(clip_id: str) -> None:
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        for job in s.exec(select(Job).where(Job.clip_id == clip_id)):
+            s.delete(job)
+        s.delete(clip)
+        s.commit()
+    shutil.rmtree(clip_dir(clip_id), ignore_errors=True)

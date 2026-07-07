@@ -1,0 +1,267 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: #10141a;
+  color: #e6e9ee;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  min-height: 100vh;
+}
+aside {
+  border-right: 1px solid #232a35;
+  padding: 16px;
+}
+aside h1 {
+  font-size: 20px;
+  margin: 0 0 16px;
+}
+main {
+  padding: 24px;
+  min-width: 0;
+}
+.upload {
+  width: 100%;
+  padding: 10px;
+  border: none;
+  border-radius: 8px;
+  background: #2f6fed;
+  color: white;
+  font-size: 14px;
+  cursor: pointer;
+}
+.upload:disabled {
+  opacity: 0.6;
+}
+.clip-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+}
+.clip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.clip-row:hover {
+  background: #1a212b;
+}
+.clip-row.selected {
+  background: #223046;
+}
+.clip-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.clip-meta {
+  color: #8b95a5;
+  font-size: 12px;
+}
+.badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 10px;
+  background: #34404f;
+}
+.status-ready {
+  background: #1d5c3a;
+}
+.status-error {
+  background: #6e2430;
+}
+.status-ingesting {
+  background: #6a5619;
+}
+.delete {
+  background: none;
+  border: none;
+  color: #66707f;
+  cursor: pointer;
+}
+.delete:hover {
+  color: #ff6b7a;
+}
+.player {
+  width: 100%;
+  max-width: 960px;
+  border-radius: 8px;
+  background: black;
+}
+.job {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  font-size: 14px;
+}
+.job progress {
+  flex: 0 0 260px;
+}
+.job.error {
+  color: #ff6b7a;
+}
+.warning {
+  color: #e5b567;
+  margin: 8px 0;
+}
+.clip-details {
+  color: #8b95a5;
+  font-size: 13px;
+}
+.empty {
+  color: #8b95a5;
+}
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 12px 0;
+}
+.tab {
+  padding: 6px 16px;
+  border: 1px solid #34404f;
+  border-radius: 6px 6px 0 0;
+  background: none;
+  color: #8b95a5;
+  cursor: pointer;
+}
+.tab.active {
+  background: #223046;
+  color: #e6e9ee;
+  border-bottom-color: #223046;
+}
+.calib-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 16px;
+}
+.calib-canvas svg {
+  width: 100%;
+  border-radius: 8px;
+  cursor: crosshair;
+  touch-action: none;
+}
+.calib-sidebar h3 {
+  margin-top: 0;
+}
+.calib-guide p {
+  font-size: 14px;
+}
+.minimap {
+  width: 140px;
+  display: block;
+  margin: 8px 0;
+}
+.minimap-floor {
+  fill: #14532d;
+  stroke: none;
+}
+.minimap-line {
+  stroke: #e6e9ee;
+  stroke-width: 0.12;
+}
+.minimap-highlight {
+  fill: #ffd23f;
+  stroke: #10141a;
+  stroke-width: 0.1;
+}
+.overlay-line {
+  fill: none;
+  stroke: #35e07f;
+  stroke-width: 3;
+  opacity: 0.85;
+}
+.overlay-line.elevated {
+  stroke: #4fc3ff;
+  stroke-dasharray: 10 6;
+}
+.calib-point circle {
+  fill: #ffd23f;
+  stroke: #10141a;
+  stroke-width: 2;
+  cursor: grab;
+}
+.calib-point text {
+  fill: #ffd23f;
+  font-size: 20px;
+  paint-order: stroke;
+  stroke: #10141a;
+  stroke-width: 3px;
+}
+.calib-status {
+  font-size: 13px;
+  color: #8b95a5;
+}
+.calib-actions {
+  display: flex;
+  gap: 8px;
+}
+.calib-actions button {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #34404f;
+  background: none;
+  color: #e6e9ee;
+  cursor: pointer;
+}
+.calib-actions button.primary {
+  background: #2f6fed;
+  border-color: #2f6fed;
+}
+.calib-actions button:disabled {
+  opacity: 0.5;
+}
+.calib-guide button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #34404f;
+  background: none;
+  color: #8b95a5;
+  cursor: pointer;
+}
+.calib-error {
+  color: #ff6b7a;
+  font-size: 13px;
+}
+.debug-scrub input[type="range"] {
+  width: 100%;
+  max-width: 960px;
+  display: block;
+}
+.debug-frame {
+  width: 100%;
+  max-width: 960px;
+  border-radius: 8px;
+  display: block;
+  margin-top: 8px;
+}
+.debug-raw {
+  fill: none;
+  stroke: #ff5566;
+  stroke-width: 3;
+}
+.debug-smooth {
+  fill: #35e07f;
+}
+.debug-tail {
+  fill: none;
+  stroke: #ffd23f;
+  stroke-width: 2;
+  opacity: 0.8;
+}
+.calib-result {
+  font-size: 13px;
+  color: #9fe8bd;
+  border: 1px solid #1d5c3a;
+  border-radius: 8px;
+  padding: 8px 12px;
+}

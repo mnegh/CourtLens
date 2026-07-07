@@ -1,0 +1,91 @@
+"""detect_ball stage: run WASB over every frame, write raw detections artifact.
+
+Artifact: <clip_dir>/ball_raw.json
+  {"fps": .., "width": .., "height": .., "detections": [[x, y, score] | null, ...]}
+indexed by frame number. Downstream stages (tracking) consume this file, so
+re-running tracking never needs the GPU again.
+"""
+
+import json
+from typing import Callable
+
+import cv2
+
+from courtlens.config import WEIGHTS_DIR, clip_dir
+from courtlens.models_ml.wasb import FRAMES_IN, BallDetector
+
+WEIGHTS = WEIGHTS_DIR / "wasb_tennis.pth.tar"
+BATCH_WINDOWS = 8
+
+_detector: BallDetector | None = None
+
+
+def _get_detector() -> BallDetector:
+    global _detector
+    if _detector is None:
+        if not WEIGHTS.exists():
+            raise RuntimeError(
+                f"ball weights missing at {WEIGHTS} — run scripts/download_weights.py"
+            )
+        _detector = BallDetector(WEIGHTS)
+    return _detector
+
+
+def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
+    cdir = clip_dir(clip_id)
+    cap = cv2.VideoCapture(str(cdir / "video.mp4"))
+    if not cap.isOpened():
+        raise RuntimeError("cannot open video.mp4")
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+
+    detector = _get_detector()
+    detections: list[list[float] | None] = []
+    window: list = []
+    batch: list[list] = []
+    n_read = 0
+
+    def flush() -> None:
+        nonlocal batch
+        if not batch:
+            return
+        for det in detector.detect_windows(batch, (width, height)):
+            detections.append(list(det) if det else None)
+        batch = []
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        n_read += 1
+        window.append(frame)
+        if len(window) == FRAMES_IN:
+            batch.append(window)
+            window = []
+            if len(batch) >= BATCH_WINDOWS:
+                flush()
+                on_progress(min(n_read / total, 0.99))
+    # Tail: pad the last partial window by repeating its final frame.
+    tail = len(window)
+    if tail:
+        window += [window[-1]] * (FRAMES_IN - tail)
+        batch.append(window)
+    flush()
+    if tail:
+        detections = detections[: n_read]  # drop padded outputs
+    cap.release()
+
+    artifact = {
+        "fps": fps,
+        "width": width,
+        "height": height,
+        "detections": detections,
+    }
+    (cdir / "ball_raw.json").write_text(json.dumps(artifact))
+    on_progress(1.0)
+
+    n_hits = sum(1 for d in detections if d)
+    print(f"[detect_ball] {clip_id}: {n_hits}/{len(detections)} frames with ball")
+    return {}

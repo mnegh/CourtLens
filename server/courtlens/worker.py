@@ -1,0 +1,131 @@
+"""Job worker: polls the jobs table and runs pipeline stages one at a time.
+
+Run as a separate process (`make worker`). A single worker serializes GPU
+work naturally; the API process only enqueues jobs.
+"""
+
+import time
+import traceback
+from datetime import datetime, timezone
+
+from sqlmodel import select
+
+from courtlens.db import init_db, session
+from courtlens.db.models import Clip, Job
+from courtlens.pipeline import ingest, render_trail, tracking
+
+POLL_INTERVAL_S = 1.0
+
+
+def _detect_ball(clip_id, on_progress):
+    # Deferred import: torch is heavy and only the worker needs it.
+    from courtlens.pipeline import ball_detect
+    return ball_detect.run(clip_id, on_progress)
+
+
+# stage name -> callable(clip_id, on_progress) -> metadata dict for the Clip row
+STAGES = {
+    "ingest": ingest.run,
+    "detect_ball": _detect_ball,
+    "build_track": tracking.run,
+    "render_trail": render_trail.run,
+}
+
+# Stage to auto-enqueue when one finishes.
+CHAIN = {
+    "detect_ball": "build_track",
+    "build_track": "render_trail",
+}
+
+# Clip.status to set when a stage finishes.
+STAGE_DONE_STATUS = {
+    "ingest": "ready",
+    "detect_ball": "ready",
+    "build_track": "ready",
+    "render_trail": "ready",
+}
+
+
+def _claim_next_job() -> Job | None:
+    with session() as s:
+        job = s.exec(
+            select(Job).where(Job.status == "pending").order_by(Job.created_at)
+        ).first()
+        if job is None:
+            return None
+        job.status = "running"
+        job.updated_at = datetime.now(timezone.utc)
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        return job
+
+
+def _update_job(job_id: str, **fields) -> None:
+    with session() as s:
+        job = s.get(Job, job_id)
+        if job is None:
+            return
+        for k, v in fields.items():
+            setattr(job, k, v)
+        job.updated_at = datetime.now(timezone.utc)
+        s.add(job)
+        s.commit()
+
+
+def _update_clip(clip_id: str, **fields) -> None:
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None:
+            return
+        for k, v in fields.items():
+            setattr(clip, k, v)
+        s.add(clip)
+        s.commit()
+
+
+def _run_job(job: Job) -> None:
+    stage_fn = STAGES.get(job.stage)
+    if stage_fn is None:
+        _update_job(job.id, status="error", error=f"unknown stage: {job.stage}")
+        return
+
+    last_written = 0.0
+
+    def on_progress(p: float) -> None:
+        nonlocal last_written
+        if p - last_written >= 0.02 or p >= 1.0:  # throttle DB writes
+            last_written = p
+            _update_job(job.id, progress=p)
+
+    try:
+        clip_fields = stage_fn(job.clip_id, on_progress) or {}
+        clip_fields.setdefault("status", STAGE_DONE_STATUS.get(job.stage, "ready"))
+        _update_clip(job.clip_id, **clip_fields)
+        _update_job(job.id, status="done", progress=1.0)
+        print(f"[worker] {job.stage} done for clip {job.clip_id}")
+        next_stage = CHAIN.get(job.stage)
+        if next_stage:
+            with session() as s:
+                s.add(Job(clip_id=job.clip_id, stage=next_stage))
+                s.commit()
+    except Exception as e:
+        traceback.print_exc()
+        _update_clip(job.clip_id, status="error")
+        _update_job(job.id, status="error", error=str(e)[:2000])
+
+
+def main() -> None:
+    init_db()
+    print("[worker] started, polling for jobs")
+    while True:
+        job = _claim_next_job()
+        if job is None:
+            time.sleep(POLL_INTERVAL_S)
+            continue
+        print(f"[worker] running {job.stage} for clip {job.clip_id}")
+        _run_job(job)
+
+
+if __name__ == "__main__":
+    main()

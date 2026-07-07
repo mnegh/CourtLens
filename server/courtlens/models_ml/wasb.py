@@ -1,0 +1,114 @@
+"""WASB-SBDT ball detector (BMVC 2023, MIT) — HRNet heatmap model wrapper.
+
+Weights: data/weights/wasb_tennis.pth.tar (tennis pretrain; padel go/no-go in P2).
+Input: sliding windows of 3 consecutive RGB frames, resized to 512x288 and
+ImageNet-normalized, concatenated channel-wise (9ch). Output: one heatmap per
+input frame; blob centroids (connected components, heatmap-weighted) become
+per-frame (x, y, confidence) detections in original video pixels.
+"""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+from courtlens.models_ml.hrnet import HRNet
+
+INP_W, INP_H = 512, 288
+FRAMES_IN = 3
+SCORE_THRESHOLD = 0.5
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+# Mirrors src/configs/model/wasb.yaml in the WASB-SBDT repo.
+WASB_CFG = {
+    "name": "hrnet",
+    "frames_in": FRAMES_IN,
+    "frames_out": FRAMES_IN,
+    "inp_height": INP_H,
+    "inp_width": INP_W,
+    "out_height": INP_H,
+    "out_width": INP_W,
+    "rgb_diff": False,
+    "out_scales": [0],
+    "MODEL": {
+        "EXTRA": {
+            "FINAL_CONV_KERNEL": 1,
+            "PRETRAINED_LAYERS": ["*"],
+            "STEM": {"INPLANES": 64, "STRIDES": [1, 1]},
+            "STAGE1": {"NUM_MODULES": 1, "NUM_BRANCHES": 1, "BLOCK": "BOTTLENECK",
+                       "NUM_BLOCKS": [1], "NUM_CHANNELS": [32], "FUSE_METHOD": "SUM"},
+            "STAGE2": {"NUM_MODULES": 1, "NUM_BRANCHES": 2, "BLOCK": "BASIC",
+                       "NUM_BLOCKS": [2, 2], "NUM_CHANNELS": [16, 32], "FUSE_METHOD": "SUM"},
+            "STAGE3": {"NUM_MODULES": 1, "NUM_BRANCHES": 3, "BLOCK": "BASIC",
+                       "NUM_BLOCKS": [2, 2, 2], "NUM_CHANNELS": [16, 32, 64],
+                       "FUSE_METHOD": "SUM"},
+            "STAGE4": {"NUM_MODULES": 1, "NUM_BRANCHES": 4, "BLOCK": "BASIC",
+                       "NUM_BLOCKS": [2, 2, 2, 2], "NUM_CHANNELS": [16, 32, 64, 128],
+                       "FUSE_METHOD": "SUM"},
+            "DECONV": {"NUM_DECONVS": 0, "KERNEL_SIZE": [], "NUM_BASIC_BLOCKS": 2},
+        },
+        "INIT_WEIGHTS": True,
+    },
+}
+
+
+def _best_blob(hm: np.ndarray) -> tuple[float, float, float] | None:
+    """Heatmap-weighted centroid of the highest-scoring connected component."""
+    if hm.max() <= SCORE_THRESHOLD:
+        return None
+    _, hm_th = cv2.threshold(hm, SCORE_THRESHOLD, 1, cv2.THRESH_BINARY)
+    n_labels, labels = cv2.connectedComponents(hm_th.astype(np.uint8))
+    best = None
+    for m in range(1, n_labels):
+        ys, xs = np.where(labels == m)
+        ws = hm[ys, xs]
+        score = float(ws.sum())
+        if best is None or score > best[2]:
+            x = float((xs * ws).sum() / ws.sum())
+            y = float((ys * ws).sum() / ws.sum())
+            best = (x, y, score)
+    return best
+
+
+class BallDetector:
+    def __init__(self, weights_path: Path, device: str | None = None):
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = HRNet(WASB_CFG)
+        ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+        self.model.load_state_dict(ckpt["model_state_dict"])
+        self.model.eval().to(self.device)
+
+    def preprocess(self, frames_bgr: list[np.ndarray]) -> torch.Tensor:
+        """3 consecutive BGR frames -> 1x9xHxW normalized tensor."""
+        chans = []
+        for f in frames_bgr:
+            rgb = cv2.cvtColor(
+                cv2.resize(f, (INP_W, INP_H), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2RGB,
+            ).astype(np.float32) / 255.0
+            rgb = (rgb - IMAGENET_MEAN) / IMAGENET_STD
+            chans.append(torch.from_numpy(rgb).permute(2, 0, 1))
+        return torch.cat(chans, dim=0).unsqueeze(0)
+
+    @torch.no_grad()
+    def detect_windows(
+        self, windows: list[list[np.ndarray]], src_size: tuple[int, int]
+    ) -> list[tuple[float, float, float] | None]:
+        """Batch of 3-frame windows -> flat per-frame detections in source pixels.
+
+        src_size: (width, height) of the original frames.
+        """
+        batch = torch.cat([self.preprocess(w) for w in windows]).to(self.device)
+        out = self.model(batch)[0]  # scale 0 -> B x 3 x INP_H x INP_W
+        hms = torch.sigmoid(out).cpu().numpy()
+        sx, sy = src_size[0] / INP_W, src_size[1] / INP_H
+        results: list[tuple[float, float, float] | None] = []
+        for b in range(hms.shape[0]):
+            for c in range(hms.shape[1]):
+                blob = _best_blob(hms[b, c])
+                results.append(
+                    (blob[0] * sx, blob[1] * sy, blob[2]) if blob else None
+                )
+        return results
