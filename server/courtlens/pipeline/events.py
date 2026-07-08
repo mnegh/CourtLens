@@ -26,7 +26,7 @@ import numpy as np
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.court.calibrate import image_to_court
+from courtlens.court.calibrate import CourtMapper
 from courtlens.court.spec import get_spec
 from courtlens.db import session
 from courtlens.db.models import Calibration, Event
@@ -67,6 +67,7 @@ def audio_onset_frames(wav_path: Path, fps: float) -> list[int]:
 def ray_hits_wall(
     uv: np.ndarray,
     camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray | None,
     rvec: np.ndarray,
     tvec: np.ndarray,
     spec,
@@ -80,10 +81,16 @@ def ray_hits_wall(
     """
     import cv2
 
+    k_mat = np.asarray(camera_matrix, dtype=np.float64)
     r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3))
     cam = -r.T @ np.asarray(tvec, dtype=np.float64).reshape(3)
-    k_inv = np.linalg.inv(np.asarray(camera_matrix, dtype=np.float64))
-    d = r.T @ (k_inv @ np.array([uv[0], uv[1], 1.0]))
+    uvn = np.asarray(uv, dtype=np.float64).reshape(1, 1, 2)
+    if dist_coeffs is not None:
+        uvn = cv2.undistortPoints(
+            uvn, k_mat, np.asarray(dist_coeffs, dtype=np.float64), P=k_mat
+        )
+    u, v = uvn.reshape(2)
+    d = r.T @ (np.linalg.inv(k_mat) @ np.array([u, v, 1.0]))
 
     # Apparent ground point (ray-ground intersection): a second gate — a real
     # wall contact projects to the ground near/beyond that wall, while a
@@ -122,9 +129,9 @@ def detect_candidates(
     points: list,
     segments: list,
     fps: float,
-    h_court_from_image: list | None,
+    mapper=None,  # CourtMapper when calibrated
     spec_sport: str = "padel",
-    pose: tuple | None = None,  # (camera_matrix, rvec, tvec) when calibrated
+    pose: tuple | None = None,  # (camera_matrix, dist, rvec, tvec) when calibrated
 ) -> list[dict]:
     spec = get_spec(spec_sport)
     events: list[dict] = []
@@ -136,8 +143,8 @@ def detect_candidates(
         px = np.array([points[f] for f in idx], dtype=np.float64)
 
         court = None
-        if h_court_from_image is not None:
-            court = image_to_court(h_court_from_image, px)
+        if mapper is not None:
+            court = mapper.to_court(px)
             v_court = _velocities(court, fps)
             speed = np.linalg.norm(v_court, axis=1)
         v_img = _velocities(px, fps)
@@ -224,7 +231,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     track = json.loads((cdir / "track.json").read_text())
     on_progress(0.1)
 
-    h_ci = None
+    mapper = None
     pose = None
     sport = "padel"
     with session() as s:
@@ -233,11 +240,12 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         ).first()
         if cal:
             res = json.loads(cal.result_json)
-            h_ci = res["h_court_from_image"]
+            mapper = CourtMapper(res)
             sport = cal.sport
             if res.get("camera_matrix"):
                 pose = (
                     np.array(res["camera_matrix"]),
+                    np.array(res.get("dist_coeffs") or [0, 0, 0, 0, 0]),
                     np.array(res["rvec"]),
                     np.array(res["tvec"]),
                 )
@@ -245,7 +253,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     # Use pre-smoothing points: smoothing rounds off the very kinks we detect.
     events = detect_candidates(
         track.get("points_raw") or track["points"],
-        track["segments"], track["fps"], h_ci, sport, pose,
+        track["segments"], track["fps"], mapper, sport, pose,
     )
     on_progress(0.5)
     fuse_audio(events, audio_onset_frames(cdir / "audio.wav", track["fps"]))

@@ -49,6 +49,9 @@ export interface CalibrationData {
   camera_position: number[] | null;
   pose_reproj_error_px: number | null;
   point_errors_px: Record<string, number>;
+  dropped_points?: string[];
+  flipped?: boolean;
+  visible_court?: [number, number][] | null;
   overlay_lines: { points: [number, number][]; elevated: boolean }[];
 }
 

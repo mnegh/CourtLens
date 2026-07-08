@@ -9,8 +9,18 @@ import cv2
 import numpy as np
 import pytest
 
+from courtlens.court.calibrate import CourtMapper
 from courtlens.court.spec import get_spec
 from courtlens.pipeline.events import detect_candidates
+
+
+def mapper():
+    return CourtMapper({"h_court_from_image": ground_homography()})
+
+
+def pose4():
+    k, rvec, tvec = camera()
+    return (k, np.zeros(5), rvec, tvec)
 
 FPS = 60.0
 W, H = 1920, 1080
@@ -89,7 +99,7 @@ def test_events_detected_with_calibration(rally):
     points, truth = rally
     n = len(points)
     events = detect_candidates(
-        points, [[0, n - 1]], FPS, ground_homography(), pose=camera()
+        points, [[0, n - 1]], FPS, mapper(), pose=pose4()
     )
     by_type = {}
     for ev in events:
@@ -114,7 +124,7 @@ def test_wall_bounce_not_called_hit(rally):
     points, truth = rally
     n = len(points)
     events = detect_candidates(
-        points, [[0, n - 1]], FPS, ground_homography(), pose=camera()
+        points, [[0, n - 1]], FPS, mapper(), pose=pose4()
     )
     for ev in events:
         if abs(ev["frame"] - truth["wall_bounce"]) <= 3:
@@ -125,7 +135,7 @@ def test_court_position_attached(rally):
     points, _ = rally
     n = len(points)
     events = detect_candidates(
-        points, [[0, n - 1]], FPS, ground_homography(), pose=camera()
+        points, [[0, n - 1]], FPS, mapper(), pose=pose4()
     )
     assert events
     spec = get_spec("padel")

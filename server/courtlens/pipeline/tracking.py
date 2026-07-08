@@ -22,6 +22,8 @@ import numpy as np
 
 from courtlens.config import clip_dir
 
+PLAY_MASK_MARGIN_FRAC = 0.04  # hull expansion as a fraction of image width
+
 BASE_GATE_PX = 60.0  # acceptance radius at 1-frame gap (1080p-ish scale)
 GATE_PER_FRAME = 40.0  # gate growth per missed frame
 MAX_GAP = 5  # frames: longer gaps end a segment
@@ -201,9 +203,74 @@ def build_track(
     return points, segments, accepted, raw
 
 
+def play_area_hull(clip_id: str, width: int, height: int) -> np.ndarray | None:
+    """Image-space convex hull of the calibrated court volume (floor corners +
+    glass tops + air above), used to drop detections from neighboring courts.
+    Returns Nx2 hull or None when the clip has no pose calibration."""
+    import cv2
+
+    from courtlens.court.spec import get_spec
+    from courtlens.db import session
+    from courtlens.db.models import Calibration
+    from sqlmodel import select
+
+    with session() as s:
+        cal = s.exec(
+            select(Calibration).where(Calibration.clip_id == clip_id)
+        ).first()
+    if cal is None:
+        return None
+    res = json.loads(cal.result_json)
+    if not res.get("camera_matrix"):
+        return None
+    spec = get_spec(cal.sport)
+    corners = []
+    for x in (0.0, spec.width):
+        for y in (0.0, spec.length):
+            for z in (0.0, 3.0, 7.0):  # floor, glass top, lob airspace
+                corners.append((x, y, z))
+    proj, _ = cv2.projectPoints(
+        np.array(corners, dtype=np.float64),
+        np.array(res["rvec"], dtype=np.float64),
+        np.array(res["tvec"], dtype=np.float64),
+        np.array(res["camera_matrix"], dtype=np.float64),
+        np.array(res.get("dist_coeffs") or [0, 0, 0, 0, 0], dtype=np.float64),
+    )
+    pts = proj.reshape(-1, 2).astype(np.float32)
+    hull = cv2.convexHull(pts).reshape(-1, 2)
+    # expand outward from the centroid so near-boundary balls survive
+    c = hull.mean(axis=0)
+    margin = PLAY_MASK_MARGIN_FRAC * width
+    out = []
+    for p in hull:
+        d = p - c
+        n = np.linalg.norm(d)
+        out.append(p + d / n * margin if n > 1e-6 else p)
+    return np.array(out, dtype=np.float32)
+
+
+def apply_play_mask(detections: list, hull: np.ndarray) -> tuple[list, int]:
+    """None-out detections outside the hull. Returns (filtered, n_dropped)."""
+    import cv2
+
+    filtered = list(detections)
+    dropped = 0
+    for i, d in enumerate(filtered):
+        if d is None:
+            continue
+        if cv2.pointPolygonTest(hull, (float(d[0]), float(d[1])), False) < 0:
+            filtered[i] = None
+            dropped += 1
+    return filtered, dropped
+
+
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     raw = json.loads((cdir / "ball_raw.json").read_text())
+    hull = play_area_hull(clip_id, raw["width"], raw["height"])
+    if hull is not None:
+        raw["detections"], n_dropped = apply_play_mask(raw["detections"], hull)
+        print(f"[build_track] {clip_id}: play-area mask dropped {n_dropped} detections")
     on_progress(0.1)
     points, segments, accepted, points_raw = build_track(
         raw["detections"], raw["width"], raw["fps"]

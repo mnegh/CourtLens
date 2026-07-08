@@ -350,6 +350,15 @@ main {
 .bounce-map .minimap {
   width: 200px;
 }
+.blind-zone {
+  fill: #10141a;
+  opacity: 0.55;
+  stroke: none;
+}
+.dev-toggle {
+  display: block;
+  margin-top: 4px;
+}
 .bounce-dot {
   fill: #ffd23f;
   stroke: #10141a;

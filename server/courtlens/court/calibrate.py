@@ -1,5 +1,11 @@
 """Calibration math: clicked image points + CourtSpec → homography and,
-when enough points are given, full camera pose (K, R, t).
+when enough points are given, full camera pose (K, dist, R, t).
+
+Real phone footage is wide-angle: radial distortion (k1, k2) is estimated
+whenever enough points exist, and all image→court mapping goes through the
+distortion-aware camera model. Clicks are human: points whose reprojection
+error is wildly inconsistent with the rest are dropped automatically and
+reported back so the UI can flag them.
 
 Pose is the prize: with pose + court dimensions the padel wall planes are
 known 3D surfaces (no visual wall detection), and elevated geometry (glass
@@ -15,38 +21,101 @@ from courtlens.court.spec import CourtSpec
 
 MIN_POINTS_HOMOGRAPHY = 4
 MIN_POINTS_POSE = 6
+MIN_POINTS_DISTORTION = 10  # need redundancy before freeing k1/k2
+OUTLIER_FACTOR = 4.0  # drop points with error > factor * median
+MAX_DROP_FRAC = 0.34  # never drop more than a third of the clicks
 
 
 @dataclass
 class CalibrationResult:
-    # image (u,v) -> court (x,y) on the ground plane, 3x3
+    # image (u,v) -> court (x,y) on the ground plane, 3x3 (undistorted space)
     h_court_from_image: list[list[float]]
     h_image_from_court: list[list[float]]
     # Full camera model; None when pose could not be recovered
     camera_matrix: list[list[float]] | None
+    dist_coeffs: list[float] | None
     rvec: list[float] | None
     tvec: list[float] | None
     camera_position: list[float] | None  # world coords, meters
     pose_reproj_error_px: float | None
     point_errors_px: dict[str, float]  # per clicked point (pose if available, else H)
+    dropped_points: list[str]  # clicks rejected as outliers
     overlay_lines: list[dict]  # [{"points": [[u,v],...], "elevated": bool}]
+    flipped: bool = False  # near/far labels mirrored to put the camera on the near side
 
 
 def _project_pose(
-    pts3: np.ndarray, k: np.ndarray, rvec: np.ndarray, tvec: np.ndarray
+    pts3: np.ndarray,
+    k: np.ndarray,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    dist: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Returns (Nx2 image points, N bool mask of points in front of camera)."""
-    r, _ = cv2.Rodrigues(rvec)
-    cam = (r @ pts3.T + tvec.reshape(3, 1)).T
+    r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3))
+    cam = (r @ pts3.T + np.asarray(tvec, dtype=np.float64).reshape(3, 1)).T
     in_front = cam[:, 2] > 0.05
-    img, _ = cv2.projectPoints(pts3, rvec, tvec, k, None)
+    img, _ = cv2.projectPoints(
+        pts3, np.asarray(rvec, dtype=np.float64),
+        np.asarray(tvec, dtype=np.float64), np.asarray(k, dtype=np.float64),
+        np.asarray(dist, dtype=np.float64) if dist is not None else None,
+    )
     return img.reshape(-1, 2), in_front
+
+
+def _calibrate_pose(
+    spec: CourtSpec,
+    image_points: dict,
+    image_size: tuple[int, int],
+):
+    """Single-view calibrateCamera; frees k1/k2 when enough points."""
+    w, h = image_size
+    ids = list(image_points)
+    obj = np.array([spec.keypoints[k].xyz for k in ids], dtype=np.float32)
+    img = np.array([image_points[k] for k in ids], dtype=np.float32)
+    k_guess = np.array(
+        [[1.2 * max(w, h), 0, w / 2], [0, 1.2 * max(w, h), h / 2], [0, 0, 1]],
+        dtype=np.float64,
+    )
+    flags = (
+        cv2.CALIB_USE_INTRINSIC_GUESS
+        | cv2.CALIB_FIX_PRINCIPAL_POINT
+        | cv2.CALIB_FIX_ASPECT_RATIO
+        | cv2.CALIB_ZERO_TANGENT_DIST
+        | cv2.CALIB_FIX_K3
+    )
+    if len(ids) < MIN_POINTS_DISTORTION:
+        flags |= cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2
+    try:
+        err, k_mat, dist, rvecs, tvecs = cv2.calibrateCamera(
+            obj.reshape(1, -1, 3), img.reshape(1, -1, 2), (w, h),
+            k_guess, None, flags=flags,
+        )
+    except cv2.error:
+        return None
+    return float(err), k_mat, dist.reshape(-1), rvecs[0], tvecs[0]
+
+
+def mirror_labels(spec: CourtSpec, image_points: dict) -> dict:
+    """Swap each keypoint label with its court-length mirror (y -> L - y).
+
+    The court is symmetric, so near/far assignment is a pure convention — but
+    scoring sides depend on it. If the solved camera lands beyond mid-court,
+    the user labeled near/far mirrored; renaming their clicks fixes it."""
+    by_xyz = {kp.xyz: kp.id for kp in spec.keypoints.values()}
+    out = {}
+    for kid, uv in image_points.items():
+        x, y, z = spec.keypoints[kid].xyz
+        mirrored = by_xyz.get((x, round(spec.length - y, 6), z), kid)
+        out[mirrored] = uv
+    return out
 
 
 def calibrate(
     spec: CourtSpec,
     image_points: dict[str, tuple[float, float]],
     image_size: tuple[int, int],
+    _allow_flip: bool = True,
 ) -> CalibrationResult:
     """image_points: keypoint id -> (u, v) pixel coords. image_size: (w, h)."""
     unknown = set(image_points) - set(spec.keypoints)
@@ -60,53 +129,65 @@ def calibrate(
             f"got {len(ground_ids)}"
         )
 
-    img_g = np.array([image_points[k] for k in ground_ids], dtype=np.float64)
+    # --- Full pose with iterative outlier-click rejection
+    points = dict(image_points)
+    dropped: list[str] = []
+    fit = None
+    max_drops = int(len(image_points) * MAX_DROP_FRAC)
+    while len(points) >= MIN_POINTS_POSE:
+        fit = _calibrate_pose(spec, points, image_size)
+        if fit is None:
+            break
+        _, k_mat, dist, rvec, tvec = fit
+        ids = list(points)
+        pts3 = np.array([spec.keypoints[k].xyz for k in ids], dtype=np.float64)
+        proj, _ = _project_pose(pts3, k_mat, rvec, tvec, dist)
+        errs = np.array(
+            [np.linalg.norm(proj[i] - np.array(points[k])) for i, k in enumerate(ids)]
+        )
+        med = float(np.median(errs))
+        worst = int(np.argmax(errs))
+        # drop clearly inconsistent clicks (mis-clicked / off-screen guesses)
+        if (
+            len(dropped) < max_drops
+            and errs[worst] > max(OUTLIER_FACTOR * med, 15.0)
+            and len(points) > MIN_POINTS_POSE
+        ):
+            dropped.append(ids[worst])
+            del points[ids[worst]]
+            continue
+        break
+
+    k_mat = dist = rvec = tvec = None
+    pose_err = None
+    if fit is not None:
+        pose_err, k_mat, dist, rvec, tvec = fit
+
+    # --- Homography on undistorted coordinates (falls back to raw when no pose)
+    ground_kept = [k for k in ground_ids if k not in dropped]
+    if len(ground_kept) < MIN_POINTS_HOMOGRAPHY:
+        ground_kept = ground_ids
+    img_g = np.array([image_points[k] for k in ground_kept], dtype=np.float64)
     court_g = np.array(
-        [spec.keypoints[k].xyz[:2] for k in ground_ids], dtype=np.float64
+        [spec.keypoints[k].xyz[:2] for k in ground_kept], dtype=np.float64
     )
-    h_ci, _ = cv2.findHomography(img_g, court_g)  # image -> court
+    if k_mat is not None:
+        img_g_h = cv2.undistortPoints(
+            img_g.reshape(-1, 1, 2), k_mat, dist, P=k_mat
+        ).reshape(-1, 2)
+    else:
+        img_g_h = img_g
+    h_ci, _ = cv2.findHomography(img_g_h, court_g)
     if h_ci is None:
         raise ValueError("homography estimation failed (degenerate points?)")
     h_ic = np.linalg.inv(h_ci)
 
-    # --- Full pose via single-view calibration with a guessed-then-refined K.
-    w, h = image_size
-    k_mat = rvec = tvec = None
-    pose_err = None
-    all_ids = list(image_points)
-    if len(all_ids) >= MIN_POINTS_POSE:
-        obj = np.array(
-            [spec.keypoints[k].xyz for k in all_ids], dtype=np.float32
-        ).reshape(1, -1, 3)
-        img = np.array(
-            [image_points[k] for k in all_ids], dtype=np.float32
-        ).reshape(1, -1, 2)
-        k_guess = np.array(
-            [[1.2 * max(w, h), 0, w / 2], [0, 1.2 * max(w, h), h / 2], [0, 0, 1]],
-            dtype=np.float64,
-        )
-        flags = (
-            cv2.CALIB_USE_INTRINSIC_GUESS
-            | cv2.CALIB_FIX_PRINCIPAL_POINT
-            | cv2.CALIB_FIX_ASPECT_RATIO
-            | cv2.CALIB_ZERO_TANGENT_DIST
-            | cv2.CALIB_FIX_K1
-            | cv2.CALIB_FIX_K2
-            | cv2.CALIB_FIX_K3
-        )
-        try:
-            err, k_mat, _dist, rvecs, tvecs = cv2.calibrateCamera(
-                obj, img, (w, h), k_guess, None, flags=flags
-            )
-            rvec, tvec, pose_err = rvecs[0], tvecs[0], float(err)
-        except cv2.error:
-            k_mat = rvec = tvec = None
-
-    # --- Per-point residuals (pose when available, homography otherwise)
+    # --- Per-point residuals over ALL clicked points (incl. dropped, for UI)
     point_errors: dict[str, float] = {}
+    all_ids = list(image_points)
     if rvec is not None:
         pts3 = np.array([spec.keypoints[k].xyz for k in all_ids], dtype=np.float64)
-        proj, _ = _project_pose(pts3, k_mat, rvec, tvec)
+        proj, _ = _project_pose(pts3, k_mat, rvec, tvec, dist)
         for i, kid in enumerate(all_ids):
             point_errors[kid] = float(
                 np.linalg.norm(proj[i] - np.array(image_points[kid]))
@@ -115,22 +196,23 @@ def calibrate(
         proj_g = cv2.perspectiveTransform(
             court_g.reshape(-1, 1, 2), h_ic
         ).reshape(-1, 2)
-        for i, kid in enumerate(ground_ids):
+        for i, kid in enumerate(ground_kept):
             point_errors[kid] = float(
                 np.linalg.norm(proj_g[i] - np.array(image_points[kid]))
             )
 
-    # --- Overlay lines for the validation view
+    # --- Overlay lines for the validation view (distortion-aware, subsampled
+    # so curved lines render curved)
     overlay: list[dict] = []
     for a, b in spec.lines:
         elevated = a[2] != 0.0 or b[2] != 0.0
+        seg = np.linspace(a, b, 12)
         if rvec is not None:
-            pts3 = np.array([a, b], dtype=np.float64)
-            proj, in_front = _project_pose(pts3, k_mat, rvec, tvec)
+            proj, in_front = _project_pose(seg, k_mat, rvec, tvec, dist)
             if not in_front.all():
                 continue
         elif not elevated:
-            ground = np.array([a[:2], b[:2]], dtype=np.float64).reshape(-1, 1, 2)
+            ground = seg[:, :2].reshape(-1, 1, 2)
             proj = cv2.perspectiveTransform(ground, h_ic).reshape(-1, 2)
         else:
             continue  # can't place elevated lines without pose
@@ -142,16 +224,28 @@ def calibrate(
     if rvec is not None:
         r, _ = cv2.Rodrigues(rvec)
         cam_pos = (-r.T @ tvec.reshape(3)).tolist()
+        # Normalize convention: the camera side is "near" (y < L/2). A camera
+        # solving beyond mid-court means the user's near/far labels were
+        # mirrored — rename their clicks and solve once more.
+        if _allow_flip and cam_pos[1] > spec.length / 2:
+            result = calibrate(
+                spec, mirror_labels(spec, image_points), image_size,
+                _allow_flip=False,
+            )
+            result.flipped = True
+            return result
 
     return CalibrationResult(
         h_court_from_image=h_ci.tolist(),
         h_image_from_court=h_ic.tolist(),
         camera_matrix=k_mat.tolist() if k_mat is not None else None,
+        dist_coeffs=dist.tolist() if dist is not None else None,
         rvec=rvec.reshape(3).tolist() if rvec is not None else None,
         tvec=tvec.reshape(3).tolist() if tvec is not None else None,
         camera_position=cam_pos,
         pose_reproj_error_px=pose_err,
         point_errors_px=point_errors,
+        dropped_points=dropped,
         overlay_lines=overlay,
     )
 
@@ -159,8 +253,83 @@ def calibrate(
 def image_to_court(
     h_court_from_image: list[list[float]], points_px: np.ndarray
 ) -> np.ndarray:
-    """Map Nx2 image pixels to court-plane meters (assumes points on ground)."""
+    """Map Nx2 image pixels to court-plane meters via homography only.
+    Only correct for distortion-free cameras; prefer CourtMapper."""
     h = np.asarray(h_court_from_image, dtype=np.float64)
     return cv2.perspectiveTransform(
         points_px.astype(np.float64).reshape(-1, 1, 2), h
     ).reshape(-1, 2)
+
+
+def visible_court_polygon(
+    result: dict,
+    image_size: tuple[int, int],
+    spec: CourtSpec,
+    cell: float = 0.1,
+) -> list[list[float]] | None:
+    """Court-floor region the camera actually sees, as a polygon in meters.
+
+    Grid-samples the floor, projects each cell through the full camera model
+    (pose + distortion), keeps cells that land inside the frame and in front
+    of the camera, then extracts the largest contour. Used to shade the blind
+    zone (e.g. the area under the camera) on the minimap.
+    Returns None when the calibration has no camera pose.
+    """
+    if not result.get("camera_matrix"):
+        return None
+    k = np.asarray(result["camera_matrix"], dtype=np.float64)
+    dist = np.asarray(result.get("dist_coeffs") or [0, 0, 0, 0, 0], dtype=np.float64)
+    rvec = np.asarray(result["rvec"], dtype=np.float64)
+    tvec = np.asarray(result["tvec"], dtype=np.float64)
+    w, h = image_size
+
+    nx, ny = int(spec.width / cell), int(spec.length / cell)
+    xs = (np.arange(nx) + 0.5) * cell
+    ys = (np.arange(ny) + 0.5) * cell
+    gx, gy = np.meshgrid(xs, ys)
+    pts3 = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1)
+
+    r, _ = cv2.Rodrigues(rvec.reshape(3))
+    cam_z = (r @ pts3.T + tvec.reshape(3, 1))[2]
+    proj, _ = cv2.projectPoints(pts3, rvec, tvec, k, dist)
+    proj = proj.reshape(-1, 2)
+    ok = (
+        (cam_z > 0.1)
+        & (proj[:, 0] >= 0) & (proj[:, 0] < w)
+        & (proj[:, 1] >= 0) & (proj[:, 1] < h)
+    )
+    mask = ok.reshape(ny, nx).astype(np.uint8)
+    if mask.sum() == 0:
+        return []
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    largest = max(contours, key=cv2.contourArea)
+    approx = cv2.approxPolyDP(largest, 2.0, True).reshape(-1, 2)
+    # grid indices -> court meters
+    return [[float((px + 0.5) * cell), float((py + 0.5) * cell)] for px, py in approx]
+
+
+class CourtMapper:
+    """Distortion-aware image→court mapping built from a stored calibration
+    result dict. Falls back to plain homography when no camera model exists."""
+
+    def __init__(self, result: dict):
+        self.h_ci = np.asarray(result["h_court_from_image"], dtype=np.float64)
+        self.k = self.dist = None
+        if result.get("camera_matrix"):
+            self.k = np.asarray(result["camera_matrix"], dtype=np.float64)
+            self.dist = np.asarray(
+                result.get("dist_coeffs") or [0, 0, 0, 0, 0], dtype=np.float64
+            )
+            self.rvec = np.asarray(result["rvec"], dtype=np.float64)
+            self.tvec = np.asarray(result["tvec"], dtype=np.float64)
+
+    def undistort(self, points_px: np.ndarray) -> np.ndarray:
+        pts = points_px.astype(np.float64).reshape(-1, 1, 2)
+        if self.k is None:
+            return pts.reshape(-1, 2)
+        return cv2.undistortPoints(pts, self.k, self.dist, P=self.k).reshape(-1, 2)
+
+    def to_court(self, points_px: np.ndarray) -> np.ndarray:
+        """Nx2 raw image pixels -> court-plane meters (ground assumption)."""
+        und = self.undistort(points_px).reshape(-1, 1, 2)
+        return cv2.perspectiveTransform(und, self.h_ci).reshape(-1, 2)

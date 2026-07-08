@@ -26,6 +26,7 @@ from scipy.optimize import least_squares
 from sqlmodel import select
 
 from courtlens.config import clip_dir
+from courtlens.court.calibrate import CourtMapper
 from courtlens.db import session
 from courtlens.db.models import Calibration, Event, Shot
 
@@ -65,6 +66,7 @@ def fit_shot(
     img_pts: np.ndarray,
     fps: float,
     camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray | None,
     rvec: np.ndarray,
     tvec: np.ndarray,
     p0_guess: np.ndarray,
@@ -74,13 +76,18 @@ def fit_shot(
     n = len(img_pts)
     dt = 1.0 / fps
     k = np.asarray(camera_matrix, dtype=np.float64)
+    dist = (
+        np.asarray(dist_coeffs, dtype=np.float64)
+        if dist_coeffs is not None
+        else None
+    )
     rv = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
     tv = np.asarray(tvec, dtype=np.float64).reshape(3, 1)
 
     def residuals(x):
         p0, v0, k_m = x[:3], x[3:6], x[6]
         pts3 = _simulate(p0, v0, k_m, n, dt)
-        proj, _ = cv2.projectPoints(pts3, rv, tv, k, None)
+        proj, _ = cv2.projectPoints(pts3, rv, tv, k, dist)
         r = (proj.reshape(-1, 2) - img_pts).ravel()
         # Soft prior: contact height near racket height. Depth along the view
         # ray trades off against speed almost freely under pixel noise
@@ -140,13 +147,14 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
 
     pose = None
-    h_ci = None
+    mapper = None
     if cal:
         res = json.loads(cal.result_json)
-        h_ci = res["h_court_from_image"]
+        mapper = CourtMapper(res)
         if res.get("camera_matrix"):
             pose = (
                 np.array(res["camera_matrix"]),
+                np.array(res.get("dist_coeffs") or [0, 0, 0, 0, 0]),
                 np.array(res["rvec"]),
                 np.array(res["tvec"]),
             )
@@ -174,9 +182,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         img = np.array([points[f] for f in frames], dtype=np.float64)
 
         # initial guesses: apparent ground position (z~1m), homography velocity
-        from courtlens.court.calibrate import image_to_court
-
-        ground = image_to_court(h_ci, img[:2])
+        ground = mapper.to_court(img[:2])
         p0g = np.array([ground[0, 0], ground[0, 1], 1.0])
         v0g = np.array(
             [

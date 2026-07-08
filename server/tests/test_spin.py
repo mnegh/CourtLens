@@ -24,7 +24,7 @@ def run_fit(img):
     k, rvec, tvec = camera()
     # deliberately rough guesses (what the stage derives from the homography)
     return fit_shot(
-        img, FPS, k, rvec, tvec,
+        img, FPS, k, None, rvec, tvec,
         p0_guess=np.array([4.5, 5.0, 1.0]),
         v0_guess=np.array([0.5, 10.0, 1.0]),
     )

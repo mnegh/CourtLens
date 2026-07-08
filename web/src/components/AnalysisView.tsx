@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, Clip, CourtSpec, EventData, Job, ShotData, TrackData } from "../api";
+import {
+  api,
+  CalibrationData,
+  Clip,
+  CourtSpec,
+  EventData,
+  Job,
+  ShotData,
+  TrackData,
+} from "../api";
 import Minimap from "./Minimap";
 
 const TYPE_LABEL: Record<string, string> = {
@@ -27,6 +36,8 @@ export default function AnalysisView({
   const [events, setEvents] = useState<EventData[]>([]);
   const [shots, setShots] = useState<ShotData[]>([]);
   const [spec, setSpec] = useState<CourtSpec | null>(null);
+  const [cal, setCal] = useState<CalibrationData | null>(null);
+  const [showCoverage, setShowCoverage] = useState(false);
   const [frameIdx, setFrameIdx] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,7 +52,8 @@ export default function AnalysisView({
 
   useEffect(() => {
     api.courtSpec("padel").then(setSpec);
-  }, []);
+    api.getCalibration(clip.id).then(setCal);
+  }, [clip.id]);
   useEffect(() => {
     if (!busy) reload();
   }, [busy, reload]);
@@ -178,6 +190,15 @@ export default function AnalysisView({
             {spec && (
               <div className="bounce-map">
                 <Minimap spec={spec}>
+                  {showCoverage && cal?.visible_court && cal.visible_court.length >= 3 && (
+                    <path
+                      className="blind-zone"
+                      fillRule="evenodd"
+                      d={`M-1,-1 H${spec.width + 1} V${spec.length + 1} H-1 Z M${cal.visible_court
+                        .map(([x, y]) => `${x},${y}`)
+                        .join(" L")} Z`}
+                    />
+                  )}
                   {bounces.map((b) => (
                     <circle
                       key={b.id}
@@ -189,6 +210,16 @@ export default function AnalysisView({
                     />
                   ))}
                 </Minimap>
+                {cal?.visible_court && (
+                  <label className="clip-details dev-toggle">
+                    <input
+                      type="checkbox"
+                      checked={showCoverage}
+                      onChange={(e) => setShowCoverage(e.target.checked)}
+                    />{" "}
+                    camera coverage (dev)
+                  </label>
+                )}
               </div>
             )}
             {bounces.length === 0 && (

@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.court.calibrate import image_to_court
+from courtlens.court.calibrate import CourtMapper
 from courtlens.db import session
 from courtlens.db.models import Calibration, Event, Job, Shot
 from courtlens.pipeline.speed import compute_shots
@@ -30,8 +30,8 @@ def _court_pos(clip_id: str, frame: int) -> tuple[float | None, float | None]:
         ).first()
     if cal is None:
         return None, None
-    h_ci = json.loads(cal.result_json)["h_court_from_image"]
-    pt = image_to_court(h_ci, np.array([track["points"][frame]]))
+    mapper = CourtMapper(json.loads(cal.result_json))
+    pt = mapper.to_court(np.array([track["points"][frame]]))
     return float(pt[0, 0]), float(pt[0, 1])
 
 

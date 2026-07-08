@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.court.calibrate import calibrate
+from courtlens.court.calibrate import calibrate, mirror_labels, visible_court_polygon
 from courtlens.court.spec import get_spec
 from courtlens.db import session
 from courtlens.db.models import Calibration, Clip
@@ -76,6 +76,9 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
         result = calibrate(spec, req.points, (clip.width, clip.height))
     except ValueError as e:
         raise HTTPException(422, str(e))
+    # If calibration mirrored near/far to normalize the camera side, store the
+    # corrected labels so the UI and result stay consistent.
+    points = mirror_labels(spec, req.points) if result.flipped else req.points
 
     with session() as s:
         # One active calibration per clip: replace any previous one.
@@ -84,7 +87,7 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
         cal = Calibration(
             clip_id=clip_id,
             sport=req.sport,
-            points_json=json.dumps(req.points),
+            points_json=json.dumps(points),
             result_json=json.dumps(asdict(result)),
         )
         s.add(cal)
@@ -92,7 +95,9 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
         s.refresh(cal)
 
     return {"id": cal.id, "clip_id": clip_id, "sport": req.sport,
-            "points": req.points, **asdict(result)}
+            "points": points, **asdict(result),
+            "visible_court": visible_court_polygon(
+                asdict(result), (clip.width, clip.height), spec)}
 
 
 @router.get("/clips/{clip_id}/calibration")
@@ -103,6 +108,10 @@ def get_calibration(clip_id: str) -> dict:
         ).first()
         if cal is None:
             raise HTTPException(404, "no calibration for this clip")
+        clip = s.get(Clip, cal.clip_id)
+        res = json.loads(cal.result_json)
         return {"id": cal.id, "clip_id": clip_id, "sport": cal.sport,
                 "points": json.loads(cal.points_json),
-                **json.loads(cal.result_json)}
+                **res,
+                "visible_court": visible_court_polygon(
+                    res, (clip.width, clip.height), get_spec(cal.sport))}

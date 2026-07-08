@@ -16,13 +16,17 @@ import numpy as np
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.court.calibrate import image_to_court
+from courtlens.court.calibrate import CourtMapper
 from courtlens.db import session
 from courtlens.db.models import Calibration, Event, Shot
 
 POST_HIT_SKIP = 1  # frames after contact to skip (racket blur / direction settle)
 POST_HIT_WINDOW = 7  # frames used for the fit
 MIN_FIT_FRAMES = 3
+# Ground-plane speeds beyond this are parallax artifacts (ball above camera
+# height projects toward the horizon), not measurements. Padel smashes top
+# out well under this.
+MAX_PLAUSIBLE_KMH = 220.0
 
 
 def _segment_of(frame: int, segments: list) -> tuple[int, int] | None:
@@ -41,13 +45,13 @@ def compute_shots(clip_id: str) -> int:
     track = json.loads(track_file.read_text())
     points, segments, fps = track["points"], track["segments"], track["fps"]
 
-    h_ci = None
+    mapper = None
     with session() as s:
         cal = s.exec(
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         if cal:
-            h_ci = json.loads(cal.result_json)["h_court_from_image"]
+            mapper = CourtMapper(json.loads(cal.result_json))
         hits = list(
             s.exec(
                 select(Event)
@@ -83,11 +87,14 @@ def compute_shots(clip_id: str) -> int:
         speed_px, r2_px = fit_speed(px)
         speed_kmh = None
         conf = r2_px * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
-        if h_ci is not None:
-            court = image_to_court(h_ci, px)
+        if mapper is not None:
+            court = mapper.to_court(px)
             speed_ms, r2_c = fit_speed(court)
             speed_kmh = speed_ms * 3.6
             conf = r2_c * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
+            if speed_kmh > MAX_PLAUSIBLE_KMH:
+                speed_kmh = None  # parallax artifact, not a measurement
+                conf = 0.0
 
         shots.append(
             Shot(
