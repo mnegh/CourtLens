@@ -74,6 +74,8 @@ class Shot(SQLModel, table=True):
     net_clearance_m: float | None = None  # min height over the sagged tape (3D fit)
     is_serve: bool = False  # first hit of its rally
     player: str | None = None  # near | far (inherited from the hit event)
+    stroke: str | None = None  # forehand | backhand | volley | serve | unknown
+    stroke_confidence: float | None = None
     confidence: float = 0.0
     created_at: datetime = Field(default_factory=_now)
 

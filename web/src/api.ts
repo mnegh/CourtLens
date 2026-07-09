@@ -89,6 +89,8 @@ export interface ShotData {
   net_clearance_m: number | null;
   is_serve: boolean;
   player: "near" | "far" | null;
+  stroke: string | null;
+  stroke_confidence: number | null;
   confidence: number;
 }
 

@@ -118,6 +118,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 if (-COURT_MARGIN <= x <= spec.width + COURT_MARGIN
                         and -COURT_MARGIN <= y <= spec.length + COURT_MARGIN):
                     kept.append({"feet_court": [round(x, 2), round(y, 2)],
+                                 "box": p["box"],
                                  "conf": p["conf"]})
             frames[fid] = kept
         batch_frames, batch_ids = [], []

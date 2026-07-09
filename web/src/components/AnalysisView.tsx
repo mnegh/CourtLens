@@ -115,9 +115,9 @@ export default function AnalysisView({
           <table className="shots-table">
             <thead>
               <tr>
-                <th>#</th><th>Frame</th><th>Player</th><th>Speed</th>
-                <th>Speed (3D fit)</th><th>Spin</th><th>Net clear</th>
-                <th>Confidence</th>
+                <th>#</th><th>Frame</th><th>Player</th><th>Stroke</th>
+                <th>Speed</th><th>Speed (3D fit)</th><th>Spin</th>
+                <th>Net clear</th><th>Confidence</th>
               </tr>
             </thead>
             <tbody>
@@ -126,6 +126,11 @@ export default function AnalysisView({
                   <td>{i + 1}{s.is_serve ? " 🎾" : ""}</td>
                   <td>{s.hit_frame}</td>
                   <td>{s.player ?? "–"}</td>
+                  <td>
+                    {s.stroke && s.stroke !== "unknown"
+                      ? `${s.stroke}${s.stroke_confidence != null ? ` (${Math.round(s.stroke_confidence * 100)}%)` : ""}`
+                      : "–"}
+                  </td>
                   <td>
                     {s.speed_kmh != null
                       ? `${s.speed_kmh.toFixed(0)} km/h`

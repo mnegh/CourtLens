@@ -29,6 +29,8 @@ _MIGRATIONS = [
     ("shot", "net_clearance_m", "FLOAT"),
     ("shot", "is_serve", "BOOLEAN DEFAULT 0"),
     ("shot", "player", "TEXT"),
+    ("shot", "stroke", "TEXT"),
+    ("shot", "stroke_confidence", "FLOAT"),
 ]
 
 

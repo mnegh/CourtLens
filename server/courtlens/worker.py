@@ -14,7 +14,7 @@ from courtlens.db import init_db, session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
 from courtlens.pipeline import (
-    ingest, players, rallies, render_fx, render_trail, spin, tracking,
+    ingest, players, rallies, render_fx, render_trail, spin, strokes, tracking,
 )
 
 POLL_INTERVAL_S = 1.0
@@ -34,6 +34,7 @@ STAGES = {
     "build_track": tracking.run,
     "detect_events": events_stage.run,
     "infer_spin": spin.run,
+    "classify_strokes": strokes.run,
     "segment_rallies": rallies.run,
     "render_trail": render_trail.run,  # kept for re-render without events
     "render_fx": render_fx.run,
@@ -45,7 +46,8 @@ CHAIN = {
     "detect_players": "build_track",
     "build_track": "detect_events",
     "detect_events": "infer_spin",
-    "infer_spin": "segment_rallies",
+    "infer_spin": "classify_strokes",
+    "classify_strokes": "segment_rallies",
     "segment_rallies": "render_fx",
 }
 
