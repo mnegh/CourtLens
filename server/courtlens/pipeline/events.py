@@ -284,6 +284,37 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         events = kinematic
     on_progress(0.5)
     fuse_audio(events, audio_onset_frames(cdir / "audio.wav", track["fps"]))
+
+    # Hit attribution: side of the nearest detected player (when the
+    # detect_players artifact exists). Resolves per-side stats and helps the
+    # hit-vs-bounce ambiguity downstream.
+    players_file = cdir / "players.json"
+    if players_file.exists():
+        pdata = json.loads(players_file.read_text())
+        pframes = {int(k): v for k, v in pdata["frames"].items()}
+        stride = pdata.get("stride", 3)
+        for ev in events:
+            if ev["type"] != "hit" or ev.get("court_x") is None:
+                continue
+            nearby = [
+                pframes[f]
+                for f in range(ev["frame"] - 2 * stride, ev["frame"] + 2 * stride + 1)
+                if f in pframes and pframes[f]
+            ]
+            best, best_d = None, 6.0  # meters gate
+            for persons in nearby:
+                for p in persons:
+                    d = float(
+                        np.hypot(
+                            p["feet_court"][0] - ev["court_x"],
+                            p["feet_court"][1] - ev["court_y"],
+                        )
+                    )
+                    if d < best_d:
+                        best, best_d = p, d
+            if best is not None:
+                net_y = get_spec(sport).length / 2
+                ev["player"] = "near" if best["feet_court"][1] < net_y else "far"
     on_progress(0.7)
 
     with session() as s:

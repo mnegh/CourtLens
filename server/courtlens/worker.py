@@ -13,7 +13,9 @@ from sqlmodel import select
 from courtlens.db import init_db, session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
-from courtlens.pipeline import ingest, rallies, render_fx, render_trail, spin, tracking
+from courtlens.pipeline import (
+    ingest, players, rallies, render_fx, render_trail, spin, tracking,
+)
 
 POLL_INTERVAL_S = 1.0
 
@@ -28,6 +30,7 @@ def _detect_ball(clip_id, on_progress):
 STAGES = {
     "ingest": ingest.run,
     "detect_ball": _detect_ball,
+    "detect_players": players.run,
     "build_track": tracking.run,
     "detect_events": events_stage.run,
     "infer_spin": spin.run,
@@ -38,7 +41,8 @@ STAGES = {
 
 # Stage to auto-enqueue when one finishes.
 CHAIN = {
-    "detect_ball": "build_track",
+    "detect_ball": "detect_players",
+    "detect_players": "build_track",
     "build_track": "detect_events",
     "detect_events": "infer_spin",
     "infer_spin": "segment_rallies",

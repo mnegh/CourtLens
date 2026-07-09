@@ -3,10 +3,12 @@ import {
   api,
   CalibrationData,
   Clip,
+  ClipStats,
   CourtSpec,
   EventData,
   Job,
   ShotData,
+  SpeedSummary,
   TrackData,
 } from "../api";
 import Minimap, { bounceStatus } from "./Minimap";
@@ -35,6 +37,7 @@ export default function AnalysisView({
   const [track, setTrack] = useState<TrackData | null>(null);
   const [events, setEvents] = useState<EventData[]>([]);
   const [shots, setShots] = useState<ShotData[]>([]);
+  const [stats, setStats] = useState<ClipStats | null>(null);
   const [spec, setSpec] = useState<CourtSpec | null>(null);
   const [cal, setCal] = useState<CalibrationData | null>(null);
   const [showCoverage, setShowCoverage] = useState(false);
@@ -48,6 +51,7 @@ export default function AnalysisView({
     api.getTrack(clip.id).then(setTrack);
     api.listEvents(clip.id).then(setEvents);
     api.listShots(clip.id).then(setShots);
+    api.getStats(clip.id).then(setStats).catch(() => setStats(null));
   }, [clip.id]);
 
   useEffect(() => {
@@ -103,26 +107,30 @@ export default function AnalysisView({
         </>
       )}
 
+      {stats && <StatsCards stats={stats} />}
+
       {shots.length > 0 && (
         <>
           <h3>Shots</h3>
           <table className="shots-table">
             <thead>
               <tr>
-                <th>#</th><th>Frame</th><th>Speed</th><th>Speed (3D fit)</th>
-                <th>Spin</th><th>Confidence</th>
+                <th>#</th><th>Frame</th><th>Player</th><th>Speed</th>
+                <th>Speed (3D fit)</th><th>Spin</th><th>Net clear</th>
+                <th>Confidence</th>
               </tr>
             </thead>
             <tbody>
               {shots.map((s, i) => (
                 <tr key={s.id} onClick={() => setFrameIdx(s.hit_frame)}>
-                  <td>{i + 1}</td>
+                  <td>{i + 1}{s.is_serve ? " 🎾" : ""}</td>
                   <td>{s.hit_frame}</td>
+                  <td>{s.player ?? "–"}</td>
                   <td>
                     {s.speed_kmh != null
                       ? `${s.speed_kmh.toFixed(0)} km/h`
                       : s.speed_px_s != null
-                        ? `${s.speed_px_s.toFixed(0)} px/s (calibrate for km/h)`
+                        ? `${s.speed_px_s.toFixed(0)} px/s`
                         : "–"}
                   </td>
                   <td>{s.speed_kmh_3d != null ? `${s.speed_kmh_3d.toFixed(0)} km/h` : "–"}</td>
@@ -131,11 +139,13 @@ export default function AnalysisView({
                       ? `${s.spin}${s.spin_confidence != null ? ` (${Math.round(s.spin_confidence * 100)}%)` : ""}`
                       : "–"}
                   </td>
+                  <td>{s.net_clearance_m != null ? `${(s.net_clearance_m * 100).toFixed(0)} cm` : "–"}</td>
                   <td>{(s.confidence * 100).toFixed(0)}%</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <p className="clip-details">🎾 = serve (first hit of a rally)</p>
         </>
       )}
 
@@ -240,6 +250,66 @@ export default function AnalysisView({
               <p className="clip-details">
                 No located bounces yet — calibrate the clip to map bounces.
               </p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function card(title: string, s: SpeedSummary | undefined, extra?: string) {
+  if (!s || s.count === 0) return null;
+  return (
+    <div className="stat-card" key={title}>
+      <div className="stat-title">{title}</div>
+      <div className="stat-big">
+        {s.max_kmh_3d ?? s.max_kmh ?? "–"}
+        <span className="stat-unit"> km/h max</span>
+      </div>
+      <div className="clip-details">
+        {s.count} shots{s.avg_kmh_3d ?? s.avg_kmh ? ` · avg ${s.avg_kmh_3d ?? s.avg_kmh} km/h` : ""}
+        {s.avg_net_clearance_m != null
+          ? ` · net +${(s.avg_net_clearance_m * 100).toFixed(0)} cm`
+          : ""}
+        {extra ? ` · ${extra}` : ""}
+      </div>
+    </div>
+  );
+}
+
+function StatsCards({ stats }: { stats: ClipStats }) {
+  const zones = Object.entries(stats.bounce_zones).sort((a, b) => b[1] - a[1]);
+  const calls = stats.line_calls;
+  return (
+    <div className="stats-row">
+      {card("All shots", stats.shots)}
+      {card("Serves", stats.serves)}
+      {card("Near player", stats.by_player.near)}
+      {card("Far player", stats.by_player.far)}
+      {stats.movement && (
+        <div className="stat-card">
+          <div className="stat-title">Movement</div>
+          <div className="stat-big">
+            {stats.movement.near?.distance_m ?? 0}
+            <span className="stat-unit"> m near</span>
+          </div>
+          <div className="clip-details">
+            far {stats.movement.far?.distance_m ?? 0} m
+          </div>
+        </div>
+      )}
+      {(zones.length > 0 || calls) && (
+        <div className="stat-card">
+          <div className="stat-title">Placement</div>
+          <div className="clip-details">
+            {zones.slice(0, 3).map(([z, n]) => (
+              <div key={z}>{z}: {n}</div>
+            ))}
+            {calls && (
+              <div>
+                in {calls.in} · alley {calls.alley} · out {calls.out}
+              </div>
             )}
           </div>
         </div>

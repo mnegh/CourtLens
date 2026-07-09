@@ -50,6 +50,7 @@ class Event(SQLModel, table=True):
     type: str  # hit | floor_bounce | wall_bounce
     confidence: float = 1.0
     source: str = "auto"  # auto | manual
+    player: str | None = None  # near | far (side attribution for hits)
     # Court-plane position (meters) at the event frame, when calibrated
     court_x: float | None = None
     court_y: float | None = None
@@ -69,6 +70,10 @@ class Shot(SQLModel, table=True):
     speed_kmh_3d: float | None = None
     spin: str | None = None  # topspin | backspin | flat | unknown
     spin_confidence: float | None = None
+    # Analytics
+    net_clearance_m: float | None = None  # min height over the sagged tape (3D fit)
+    is_serve: bool = False  # first hit of its rally
+    player: str | None = None  # near | far (inherited from the hit event)
     confidence: float = 0.0
     created_at: datetime = Field(default_factory=_now)
 

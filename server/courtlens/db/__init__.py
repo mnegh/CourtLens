@@ -23,8 +23,28 @@ def _set_sqlite_pragma(dbapi_connection, _record):
     cursor.close()
 
 
+# Columns added after a table already shipped: create_all() won't add them.
+_MIGRATIONS = [
+    ("event", "player", "TEXT"),
+    ("shot", "net_clearance_m", "FLOAT"),
+    ("shot", "is_serve", "BOOLEAN DEFAULT 0"),
+    ("shot", "player", "TEXT"),
+]
+
+
 def init_db() -> None:
     SQLModel.metadata.create_all(engine)
+    with engine.connect() as conn:
+        for table, column, ctype in _MIGRATIONS:
+            cols = [
+                r[1]
+                for r in conn.exec_driver_sql(f"PRAGMA table_info({table})")
+            ]
+            if cols and column not in cols:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {ctype}"
+                )
+        conn.commit()
 
 
 @contextmanager

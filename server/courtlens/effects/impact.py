@@ -49,6 +49,8 @@ class ImpactDrawer:
             speed = self.speed_by_frame.get(ev["frame"])
             if speed and age < LABEL_FRAMES:
                 self._label(frame, x, y, f"{speed:.0f} km/h", age)
+            if ev.get("call") and age < LABEL_FRAMES:
+                self._label(frame, x, y + int(34 * self.scale), ev["call"], age)
 
         if overlay is not None:
             frame = cv2.add(frame, overlay)

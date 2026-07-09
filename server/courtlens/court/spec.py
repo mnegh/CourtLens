@@ -43,9 +43,20 @@ class CourtSpec:
     keypoints: dict[str, Keypoint]
     lines: list[tuple[Point3, Point3]]
     wall_planes: list[WallPlane] = field(default_factory=list)
+    net_height_post: float = 0.92
+    net_height_center: float = 0.88
 
     def ground_keys(self) -> list[str]:
         return [k for k, kp in self.keypoints.items() if kp.xyz[2] == 0.0]
+
+    def net_height_at(self, x: float) -> float:
+        """Sagged tape height at court-width position x (parabolic profile:
+        post height at the sidelines, center height mid-court)."""
+        t = 2.0 * x / self.width - 1.0  # -1 at left line, 0 center, +1 right
+        t = max(-1.0, min(1.0, t))
+        return self.net_height_center + (
+            self.net_height_post - self.net_height_center
+        ) * t * t
 
 
 def _padel() -> CourtSpec:
@@ -121,6 +132,8 @@ def _padel() -> CourtSpec:
         keypoints={k.id: k for k in kps},
         lines=lines,
         wall_planes=walls,
+        net_height_post=0.92,
+        net_height_center=0.88,
     )
 
 
@@ -191,6 +204,8 @@ def _tennis() -> CourtSpec:
         keypoints={k.id: k for k in kps},
         lines=lines,
         wall_planes=[],  # no walls: past the lines is out
+        net_height_post=NET_POST_H,
+        net_height_center=0.914,
     )
 
 

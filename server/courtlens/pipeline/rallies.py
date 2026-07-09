@@ -116,6 +116,31 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 )
             )
         s.commit()
+
+    # Serve = first hit of each rally (tag the corresponding shots)
+    from courtlens.db.models import Shot
+
+    with session() as s:
+        hits = [
+            ev.frame
+            for ev in s.exec(
+                select(Event).where(
+                    Event.clip_id == clip_id, Event.type == "hit"
+                ).order_by(Event.frame)
+            )
+        ]
+        serve_frames = set()
+        for rd in new:
+            first = next(
+                (f for f in hits if rd["start_frame"] <= f <= rd["end_frame"]),
+                None,
+            )
+            if first is not None:
+                serve_frames.add(first)
+        for shot in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
+            shot.is_serve = shot.hit_frame in serve_frames
+            s.add(shot)
+        s.commit()
     on_progress(1.0)
-    print(f"[segment_rallies] {clip_id}: {len(new)} rallies")
+    print(f"[segment_rallies] {clip_id}: {len(new)} rallies, {len(serve_frames)} serves")
     return {}

@@ -116,7 +116,26 @@ def fit_shot(
         "speed_ms": float(np.linalg.norm(v0)),
         "p0": p0.tolist(),
         "v0": v0.tolist(),
+        "n": n,
+        "dt": dt,
     }
+
+
+def net_clearance(fit: dict, spec) -> float | None:
+    """Height margin over the sagged net tape where the fitted 3D trajectory
+    crosses the net plane; None when the flight never crosses it."""
+    pts = _simulate(
+        np.array(fit["p0"]), np.array(fit["v0"]), fit["k_m"], fit["n"], fit["dt"]
+    )
+    net_y = spec.length / 2
+    for i in range(len(pts) - 1):
+        y0, y1 = pts[i, 1], pts[i + 1, 1]
+        if (y0 - net_y) * (y1 - net_y) <= 0 and y0 != y1:
+            t = (net_y - y0) / (y1 - y0)
+            x = pts[i, 0] + t * (pts[i + 1, 0] - pts[i, 0])
+            z = pts[i, 2] + t * (pts[i + 1, 2] - pts[i, 2])
+            return round(float(z - spec.net_height_at(x)), 3)
+    return None
 
 
 def classify(k_m: float, residual_px: float) -> tuple[str, float]:
@@ -148,7 +167,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     pose = None
     mapper = None
+    spec = None
     if cal:
+        from courtlens.court.spec import get_spec
+
+        spec = get_spec(cal.sport)
         res = json.loads(cal.result_json)
         mapper = CourtMapper(res)
         if res.get("camera_matrix"):
@@ -201,6 +224,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
             if fit["residual_px"] <= MAX_RESIDUAL_PX:
                 shot.speed_kmh_3d = round(fit["speed_ms"] * 3.6, 1)
+                if spec is not None:
+                    shot.net_clearance_m = net_clearance(fit, spec)
             updated += 1
         on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
 

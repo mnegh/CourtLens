@@ -29,11 +29,9 @@ MIN_FIT_FRAMES = 3
 MAX_PLAUSIBLE_KMH = 220.0
 
 
-def _segment_of(frame: int, segments: list) -> tuple[int, int] | None:
-    for s, e in segments:
-        if s <= frame <= e:
-            return s, e
-    return None
+# NOTE: the post-hit window deliberately ignores segment boundaries — racket
+# contact usually occludes the ball for a frame or two, splitting the track
+# exactly at the hit. The window is bounded by the NEXT EVENT instead.
 
 
 def compute_shots(clip_id: str) -> int:
@@ -52,21 +50,23 @@ def compute_shots(clip_id: str) -> int:
         ).first()
         if cal:
             mapper = CourtMapper(json.loads(cal.result_json))
-        hits = list(
+        all_events = list(
             s.exec(
                 select(Event)
-                .where(Event.clip_id == clip_id, Event.type == "hit")
+                .where(Event.clip_id == clip_id)
                 .order_by(Event.frame)
             )
         )
+    hits = [ev for ev in all_events if ev.type == "hit"]
+    event_frames = sorted(ev.frame for ev in all_events)
 
     shots = []
     for hit in hits:
-        seg = _segment_of(hit.frame, segments)
-        if seg is None:
-            continue
         f0 = hit.frame + POST_HIT_SKIP
-        f1 = min(hit.frame + POST_HIT_SKIP + POST_HIT_WINDOW, seg[1])
+        f1 = hit.frame + POST_HIT_SKIP + POST_HIT_WINDOW
+        next_ev = next((f for f in event_frames if f > hit.frame + 2), None)
+        if next_ev is not None:
+            f1 = min(f1, next_ev)
         frames = [f for f in range(f0, f1 + 1) if f < len(points) and points[f]]
         if len(frames) < MIN_FIT_FRAMES:
             continue
@@ -103,6 +103,7 @@ def compute_shots(clip_id: str) -> int:
                 frames_used=len(frames),
                 speed_px_s=speed_px,
                 speed_kmh=speed_kmh,
+                player=hit.player,
                 confidence=round(conf, 3),
             )
         )

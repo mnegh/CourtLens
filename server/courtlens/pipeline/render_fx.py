@@ -38,16 +38,31 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         ).first()
         sport = cal.sport if cal else "padel"
 
+    spec_for_calls = get_spec(sport)
     ev_dicts = []
     for ev in events:
         # place the effect at the tracked ball position at the event frame
         pos = points[ev.frame] if ev.frame < len(points) and points[ev.frame] else None
+        call = None
+        if (
+            sport == "tennis"
+            and ev.type == "floor_bounce"
+            and ev.court_x is not None
+        ):
+            eps = 0.05
+            x, y = ev.court_x, ev.court_y
+            if (x < -eps or x > spec_for_calls.width + eps
+                    or y < -eps or y > spec_for_calls.length + eps):
+                call = "OUT"
+            elif x < 1.372 - eps or x > spec_for_calls.width - 1.372 + eps:
+                call = "ALLEY"
         ev_dicts.append(
             {
                 "frame": ev.frame,
                 "type": ev.type,
                 "x": pos[0] if pos else None,
                 "y": pos[1] if pos else None,
+                "call": call,
             }
         )
     shot_dicts = [{"hit_frame": sh.hit_frame, "speed_kmh": sh.speed_kmh} for sh in shots]

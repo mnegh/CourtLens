@@ -86,7 +86,32 @@ export interface ShotData {
   speed_kmh_3d: number | null;
   spin: "topspin" | "backspin" | "flat" | "unknown" | null;
   spin_confidence: number | null;
+  net_clearance_m: number | null;
+  is_serve: boolean;
+  player: "near" | "far" | null;
   confidence: number;
+}
+
+export interface SpeedSummary {
+  count: number;
+  avg_kmh?: number;
+  max_kmh?: number;
+  avg_kmh_3d?: number;
+  max_kmh_3d?: number;
+  avg_net_clearance_m?: number;
+}
+
+export interface ClipStats {
+  sport: string;
+  shots: SpeedSummary;
+  serves: SpeedSummary;
+  by_player: Record<string, SpeedSummary>;
+  bounce_zones: Record<string, number>;
+  line_calls: Record<string, number> | null;
+  movement: Record<
+    string,
+    { distance_m: number; samples: number; mean_x: number | null; mean_y: number | null }
+  > | null;
 }
 
 export interface ScoreSnapshot {
@@ -151,6 +176,10 @@ export const api = {
     fetch(`/api/events/${eventId}`, { method: "DELETE" }),
   listShots: (id: string) =>
     fetch(`/api/clips/${id}/shots`).then((r) => json<ShotData[]>(r)),
+  getStats: (id: string) =>
+    fetch(`/api/clips/${id}/stats`).then((r) =>
+      r.status === 409 ? null : json<ClipStats>(r),
+    ),
   rerender: (id: string) =>
     fetch(`/api/clips/${id}/render`, { method: "POST" }).then((r) => json<Job>(r)),
   getScore: (id: string, goldenPoint = true) =>
