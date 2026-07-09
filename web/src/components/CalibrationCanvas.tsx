@@ -14,6 +14,8 @@ export default function CalibrationCanvas({
   clip: Clip;
   onCalibrated?: (cal: CalibrationData) => void;
 }) {
+  const [sport, setSport] = useState<string>("padel");
+  const [refine, setRefine] = useState(true);
   const [spec, setSpec] = useState<CourtSpec | null>(null);
   const [points, setPoints] = useState<Points>({});
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -25,14 +27,18 @@ export default function CalibrationCanvas({
   const svgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
-    api.courtSpec("padel").then(setSpec);
     api.getCalibration(clip.id).then((cal) => {
       if (cal) {
+        setSport(cal.sport);
         setPoints(cal.points);
         setResult(cal);
       }
     });
   }, [clip.id]);
+
+  useEffect(() => {
+    api.courtSpec(sport).then(setSpec);
+  }, [sport]);
 
   // First unplaced keypoint in priority order = suggested next target
   const nextId = useMemo(() => {
@@ -71,8 +77,9 @@ export default function CalibrationCanvas({
     setBusy(true);
     setError(null);
     try {
-      const cal = await api.createCalibration(clip.id, "padel", points);
+      const cal = await api.createCalibration(clip.id, sport, points, refine);
       setResult(cal);
+      setPoints(cal.points); // may be snapped/normalized by the server
       onCalibrated?.(cal);
     } catch (e) {
       setError(String(e));
@@ -133,6 +140,22 @@ export default function CalibrationCanvas({
 
       <aside className="calib-sidebar">
         <h3>Calibration</h3>
+        <label className="clip-details">
+          sport:{" "}
+          <select
+            value={sport}
+            onChange={(e) => {
+              setSport(e.target.value);
+              setPoints({});
+              setResult(null);
+              setTargetId(null);
+              setSkipped(new Set());
+            }}
+          >
+            <option value="padel">padel</option>
+            <option value="tennis">tennis</option>
+          </select>
+        </label>
         {activeKp ? (
           <div className="calib-guide">
             <p>
@@ -161,6 +184,14 @@ export default function CalibrationCanvas({
               : "Enough for full 3D pose."}
         </p>
 
+        <label className="clip-details">
+          <input
+            type="checkbox"
+            checked={refine}
+            onChange={(e) => setRefine(e.target.checked)}
+          />{" "}
+          snap clicks to line intersections
+        </label>
         <div className="calib-actions">
           <button
             onClick={() => {

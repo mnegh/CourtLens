@@ -60,6 +60,55 @@ class CalibrationRequest(BaseModel):
     sport: str = "padel"
     # keypoint id -> [u, v] pixel coords in the *original* video resolution
     points: dict[str, tuple[float, float]]
+    # snap clicks to detected white-line intersections and iterate
+    # predict -> snap -> recalibrate until convergence
+    refine: bool = False
+
+
+def _refine_points(
+    spec, points: dict, frame_path, image_size, iterations: int = 3
+) -> dict:
+    import cv2
+    import numpy as np
+
+    from courtlens.court.refine import snap_to_line_intersection
+
+    img = cv2.imread(str(frame_path))
+    if img is None:
+        return points
+    line_keys = [
+        k for k in spec.keypoints if spec.keypoints[k].xyz[2] == 0.0
+    ]
+    current = dict(points)
+    for it in range(iterations):
+        try:
+            res = calibrate(spec, current, image_size)
+        except ValueError:
+            return points
+        if not res.camera_matrix:
+            break
+        k = np.array(res.camera_matrix)
+        dist = np.array(res.dist_coeffs)
+        rv, tv = np.array(res.rvec), np.array(res.tvec)
+        roi = 40 if it == 0 else 22
+        snapped = {}
+        for kid in line_keys:
+            xyz = np.array([spec.keypoints[kid].xyz], dtype=np.float64)
+            proj, _ = cv2.projectPoints(xyz, rv, tv, k, dist)
+            u, v = proj.reshape(2)
+            if not (0 <= u < image_size[0] and 0 <= v < image_size[1]):
+                continue
+            s = snap_to_line_intersection(img, (u, v), roi=roi)
+            if s:
+                snapped[kid] = (round(s[0], 2), round(s[1], 2))
+        # keep user-supplied non-line points (net posts etc.) as-is
+        for kid, p in points.items():
+            if kid not in line_keys:
+                snapped.setdefault(kid, p)
+        if len([k for k in snapped if k in line_keys]) < 6:
+            return current  # too few snaps to trust; keep last good set
+        current = snapped
+    return current
 
 
 @router.post("/clips/{clip_id}/calibration")
@@ -72,10 +121,19 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
             raise HTTPException(409, "clip not ingested yet")
 
     spec = get_spec(req.sport)
+    points_in = req.points
+    if req.refine:
+        frame = clip_dir(clip_id) / "frame_0.00.jpg"
+        if not frame.exists():
+            get_frame(clip_id, 0.0)  # extract via the existing endpoint logic
+        points_in = _refine_points(
+            spec, req.points, frame, (clip.width, clip.height)
+        )
     try:
-        result = calibrate(spec, req.points, (clip.width, clip.height))
+        result = calibrate(spec, points_in, (clip.width, clip.height))
     except ValueError as e:
         raise HTTPException(422, str(e))
+    req = CalibrationRequest(sport=req.sport, points=points_in)
     # If calibration mirrored near/far to normalize the camera side, store the
     # corrected labels so the UI and result stay consistent.
     points = mirror_labels(spec, req.points) if result.flipped else req.points

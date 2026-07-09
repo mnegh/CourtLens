@@ -22,11 +22,10 @@ from courtlens.db.models import Event, Rally
 
 QUIET_GAP_S = 2.0  # no ball & no events for this long ends a rally
 MIN_RALLY_EVENTS = 1
-NET_Y = 10.0  # padel court midline
 
 
 def segment(
-    points: list, events: list[dict], fps: float
+    points: list, events: list[dict], fps: float, net_y: float = 10.0
 ) -> list[dict]:
     """events: [{frame, type, court_y?}] sorted. Returns rally dicts."""
     if not events:
@@ -38,15 +37,15 @@ def segment(
     cur: list[dict] = [events[0]]
     for ev in events[1:]:
         if ev["frame"] - cur[-1]["frame"] > gap_frames:
-            rallies.append(_close(cur, points, fps))
+            rallies.append(_close(cur, points, fps, net_y))
             cur = [ev]
         else:
             cur.append(ev)
-    rallies.append(_close(cur, points, fps))
+    rallies.append(_close(cur, points, fps, net_y))
     return [r for r in rallies if r is not None]
 
 
-def _close(evs: list[dict], points: list, fps: float) -> dict | None:
+def _close(evs: list[dict], points: list, fps: float, net_y: float) -> dict | None:
     if len(evs) < MIN_RALLY_EVENTS:
         return None
     start, end = evs[0]["frame"], evs[-1]["frame"]
@@ -65,7 +64,7 @@ def _close(evs: list[dict], points: list, fps: float) -> dict | None:
     if floor_bounces:
         last = floor_bounces[-1]
         # ball died on this side -> that side lost
-        suggested = "far" if last["court_y"] > NET_Y else "near"
+        suggested = "far" if last["court_y"] > net_y else "near"
         suggested = {"near": "far", "far": "near"}[suggested]
 
     return {"start_frame": s, "end_frame": e, "suggested_winner": suggested}
@@ -81,8 +80,17 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 select(Event).where(Event.clip_id == clip_id).order_by(Event.frame)
             )
         ]
+    net_y = 10.0
+    with session() as s:
+        from courtlens.db.models import Calibration
+        from courtlens.court.spec import get_spec
+        cal = s.exec(
+            select(Calibration).where(Calibration.clip_id == clip_id)
+        ).first()
+        if cal:
+            net_y = get_spec(cal.sport).length / 2
     on_progress(0.3)
-    new = segment(track["points"], evs, track["fps"])
+    new = segment(track["points"], evs, track["fps"], net_y)
 
     with session() as s:
         old = list(s.exec(select(Rally).where(Rally.clip_id == clip_id)))

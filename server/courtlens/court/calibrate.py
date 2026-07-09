@@ -22,6 +22,7 @@ from courtlens.court.spec import CourtSpec
 MIN_POINTS_HOMOGRAPHY = 4
 MIN_POINTS_POSE = 6
 MIN_POINTS_DISTORTION = 10  # need redundancy before freeing k1/k2
+MIN_POINTS_FREE_PP = 14  # broadcast crops shift the principal point off-center
 OUTLIER_FACTOR = 4.0  # drop points with error > factor * median
 MAX_DROP_FRAC = 0.34  # never drop more than a third of the clicks
 
@@ -79,11 +80,12 @@ def _calibrate_pose(
     )
     flags = (
         cv2.CALIB_USE_INTRINSIC_GUESS
-        | cv2.CALIB_FIX_PRINCIPAL_POINT
         | cv2.CALIB_FIX_ASPECT_RATIO
         | cv2.CALIB_ZERO_TANGENT_DIST
         | cv2.CALIB_FIX_K3
     )
+    if len(ids) < MIN_POINTS_FREE_PP:
+        flags |= cv2.CALIB_FIX_PRINCIPAL_POINT
     if len(ids) < MIN_POINTS_DISTORTION:
         flags |= cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2
     try:

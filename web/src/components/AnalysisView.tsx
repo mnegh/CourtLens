@@ -51,8 +51,10 @@ export default function AnalysisView({
   }, [clip.id]);
 
   useEffect(() => {
-    api.courtSpec("padel").then(setSpec);
-    api.getCalibration(clip.id).then(setCal);
+    api.getCalibration(clip.id).then((c) => {
+      setCal(c);
+      api.courtSpec(c?.sport ?? "padel").then(setSpec);
+    });
   }, [clip.id]);
   useEffect(() => {
     if (!busy) reload();

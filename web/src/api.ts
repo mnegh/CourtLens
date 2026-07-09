@@ -182,10 +182,11 @@ export const api = {
     clipId: string,
     sport: string,
     points: Record<string, [number, number]>,
+    refine = true,
   ) =>
     fetch(`/api/clips/${clipId}/calibration`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sport, points }),
+      body: JSON.stringify({ sport, points, refine }),
     }).then((r) => json<CalibrationData>(r)),
 };

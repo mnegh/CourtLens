@@ -124,7 +124,77 @@ def _padel() -> CourtSpec:
     )
 
 
-_SPECS = {"padel": _padel()}
+def _tennis() -> CourtSpec:
+    """Doubles court. x across width (0..10.97), y along length (0..23.77),
+    net at y = 11.885. No walls — the ball is out past the lines."""
+    W, L = 10.97, 23.77
+    NET_Y = L / 2
+    ALLEY = 1.372  # doubles alley width; singles sidelines sit inside
+    SX_L, SX_R = ALLEY, W - ALLEY
+    SL = 6.40  # service line distance from the net
+    SY_NEAR, SY_FAR = NET_Y - SL, NET_Y + SL
+    NET_POST_H = 1.07  # net height at the posts (0.914 at center)
+    POST_X = 0.914  # posts stand 0.914 m OUTSIDE the doubles sidelines
+    CX = W / 2
+
+    kps = [
+        # Doubles corners (baseline x doubles sideline)
+        Keypoint("corner_nl", "Near-left doubles corner (baseline meets doubles sideline)", (0, 0, 0), 1),
+        Keypoint("corner_nr", "Near-right doubles corner", (W, 0, 0), 1),
+        Keypoint("corner_fl", "Far-left doubles corner", (0, L, 0), 1),
+        Keypoint("corner_fr", "Far-right doubles corner", (W, L, 0), 1),
+        # Singles sideline x baseline
+        Keypoint("singles_nl", "Near baseline meets left singles sideline", (SX_L, 0, 0), 2),
+        Keypoint("singles_nr", "Near baseline meets right singles sideline", (SX_R, 0, 0), 2),
+        Keypoint("singles_fl", "Far baseline meets left singles sideline", (SX_L, L, 0), 2),
+        Keypoint("singles_fr", "Far baseline meets right singles sideline", (SX_R, L, 0), 2),
+        # Service line x singles sideline
+        Keypoint("service_nl", "Near service line, left end (at singles sideline)", (SX_L, SY_NEAR, 0), 2),
+        Keypoint("service_nr", "Near service line, right end", (SX_R, SY_NEAR, 0), 2),
+        Keypoint("service_fl", "Far service line, left end", (SX_L, SY_FAR, 0), 2),
+        Keypoint("service_fr", "Far service line, right end", (SX_R, SY_FAR, 0), 2),
+        # Center service Ts
+        Keypoint("t_near", "Near T (center service line meets service line)", (CX, SY_NEAR, 0), 2),
+        Keypoint("t_far", "Far T (center service line meets service line)", (CX, SY_FAR, 0), 2),
+        # Net posts (0.914 m outside the doubles lines; elevated tops sharpen pose)
+        Keypoint("net_l", "Base of left net post (ground)", (-POST_X, NET_Y, 0), 3),
+        Keypoint("net_r", "Base of right net post (ground)", (W + POST_X, NET_Y, 0), 3),
+        Keypoint("post_top_l", "Top of left net post", (-POST_X, NET_Y, NET_POST_H), 3),
+        Keypoint("post_top_r", "Top of right net post", (W + POST_X, NET_Y, NET_POST_H), 3),
+    ]
+
+    lines: list[tuple[Point3, Point3]] = [
+        # Doubles outline
+        ((0, 0, 0), (W, 0, 0)),
+        ((0, L, 0), (W, L, 0)),
+        ((0, 0, 0), (0, L, 0)),
+        ((W, 0, 0), (W, L, 0)),
+        # Singles sidelines
+        ((SX_L, 0, 0), (SX_L, L, 0)),
+        ((SX_R, 0, 0), (SX_R, L, 0)),
+        # Service lines
+        ((SX_L, SY_NEAR, 0), (SX_R, SY_NEAR, 0)),
+        ((SX_L, SY_FAR, 0), (SX_R, SY_FAR, 0)),
+        # Center service line
+        ((CX, SY_NEAR, 0), (CX, SY_FAR, 0)),
+        # Net line + posts + tape (posts outside the doubles lines)
+        ((-POST_X, NET_Y, 0), (W + POST_X, NET_Y, 0)),
+        ((-POST_X, NET_Y, 0), (-POST_X, NET_Y, NET_POST_H)),
+        ((W + POST_X, NET_Y, 0), (W + POST_X, NET_Y, NET_POST_H)),
+        ((-POST_X, NET_Y, NET_POST_H), (W + POST_X, NET_Y, NET_POST_H)),
+    ]
+
+    return CourtSpec(
+        sport="tennis",
+        width=W,
+        length=L,
+        keypoints={k.id: k for k in kps},
+        lines=lines,
+        wall_planes=[],  # no walls: past the lines is out
+    )
+
+
+_SPECS = {"padel": _padel(), "tennis": _tennis()}
 
 
 def get_spec(sport: str) -> CourtSpec:
