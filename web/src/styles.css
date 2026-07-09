@@ -165,6 +165,10 @@ main {
   fill: #14532d;
   stroke: none;
 }
+.minimap-surround {
+  fill: #0b2e1c;
+  stroke: none;
+}
 .minimap-line {
   stroke: #e6e9ee;
   stroke-width: 0.12;
@@ -364,6 +368,24 @@ main {
   stroke: #10141a;
   stroke-width: 0.06;
 }
+.bounce-alley {
+  fill: #ff9d3f;
+}
+.bounce-out {
+  fill: #ff4d5e;
+  stroke: #ffffff;
+  stroke-width: 0.08;
+}
+.minimap-legend .dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+.minimap-legend .dot.in { background: #ffd23f; }
+.minimap-legend .dot.alley { background: #ff9d3f; }
+.minimap-legend .dot.out { background: #ff4d5e; }
 .score-header {
   display: flex;
   gap: 16px;

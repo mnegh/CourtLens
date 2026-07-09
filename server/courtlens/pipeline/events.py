@@ -251,10 +251,37 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 )
 
     # Use pre-smoothing points: smoothing rounds off the very kinks we detect.
-    events = detect_candidates(
-        track.get("points_raw") or track["points"],
-        track["segments"], track["fps"], mapper, sport, pose,
+    pts = track.get("points_raw") or track["points"]
+    kinematic = detect_candidates(
+        pts, track["segments"], track["fps"], mapper, sport, pose,
     )
+
+    # Learned classifier (trained on TrackNet tennis events) takes over
+    # hit/floor typing when its model exists; the pose-based wall test stays
+    # geometric (the classifier has no wall class). Kinematic candidates
+    # remain the fallback.
+    from courtlens.models_ml.event_classifier import EventClassifier
+
+    if EventClassifier.available():
+        learned = EventClassifier().scan(pts, track["segments"], track["width"])
+        walls = [ev for ev in kinematic if ev["type"] == "wall_bounce"]
+        merged: list[dict] = list(walls)
+        for ev in learned:
+            near_wall = any(abs(ev["frame"] - w["frame"]) <= 3 for w in walls)
+            if not near_wall:
+                merged.append(ev)
+        merged.sort(key=lambda ev: ev["frame"])
+        # attach court positions for events that lack them
+        if mapper is not None:
+            import numpy as _np
+
+            for ev in merged:
+                if "court_x" not in ev and pts[ev["frame"]] is not None:
+                    c = mapper.to_court(_np.array([pts[ev["frame"]]]))
+                    ev["court_x"], ev["court_y"] = float(c[0, 0]), float(c[0, 1])
+        events = merged
+    else:
+        events = kinematic
     on_progress(0.5)
     fuse_audio(events, audio_onset_frames(cdir / "audio.wav", track["fps"]))
     on_progress(0.7)

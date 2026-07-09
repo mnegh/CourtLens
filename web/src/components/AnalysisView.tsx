@@ -9,7 +9,7 @@ import {
   ShotData,
   TrackData,
 } from "../api";
-import Minimap from "./Minimap";
+import Minimap, { bounceStatus } from "./Minimap";
 
 const TYPE_LABEL: Record<string, string> = {
   hit: "Hit",
@@ -201,17 +201,29 @@ export default function AnalysisView({
                         .join(" L")} Z`}
                     />
                   )}
-                  {bounces.map((b) => (
-                    <circle
-                      key={b.id}
-                      cx={b.court_x!}
-                      cy={b.court_y!}
-                      r={0.25}
-                      className="bounce-dot"
-                      opacity={b.frame === frameIdx ? 1 : 0.7}
-                    />
-                  ))}
+                  {bounces.map((b) => {
+                    const status = bounceStatus(spec, b.court_x!, b.court_y!);
+                    return (
+                      <circle
+                        key={b.id}
+                        cx={b.court_x!}
+                        cy={b.court_y!}
+                        r={status === "out" ? 0.32 : 0.25}
+                        className={`bounce-dot bounce-${status}`}
+                        opacity={b.frame === frameIdx ? 1 : 0.75}
+                      >
+                        <title>{`f${b.frame} — ${status.toUpperCase()}`}</title>
+                      </circle>
+                    );
+                  })}
                 </Minimap>
+                {spec.sport === "tennis" && bounces.length > 0 && (
+                  <p className="clip-details minimap-legend">
+                    <span className="dot in" /> in&nbsp;&nbsp;
+                    <span className="dot alley" /> alley (out in singles)&nbsp;&nbsp;
+                    <span className="dot out" /> out
+                  </p>
+                )}
                 {cal?.visible_court && (
                   <label className="clip-details dev-toggle">
                     <input

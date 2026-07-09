@@ -1,17 +1,19 @@
 import { CourtSpec } from "../api";
 
-const PAD = 1; // meters of margin around the court
+export const MINIMAP_PAD = 2.0; // meters of out-of-court margin shown
 
-/** Top-down court diagram. Ground lines only (z components dropped).
- *  Optionally highlights one keypoint (used by the calibration guide);
- *  `children` lets callers add dots (bounces, ball position) in court coords. */
+/** Top-down court diagram with a margin so out-of-court bounces are visible.
+ *  Ground lines only (z components dropped). Optionally highlights one
+ *  keypoint (calibration guide); `children` render in court coordinates. */
 export default function Minimap({
   spec,
+  pad = MINIMAP_PAD,
   highlightKeypoint,
   onClickPoint,
   children,
 }: {
   spec: CourtSpec;
+  pad?: number;
   highlightKeypoint?: string;
   onClickPoint?: (x: number, y: number) => void;
   children?: React.ReactNode;
@@ -20,20 +22,27 @@ export default function Minimap({
   return (
     <svg
       className="minimap"
-      viewBox={`${-PAD} ${-PAD} ${spec.width + 2 * PAD} ${spec.length + 2 * PAD}`}
+      viewBox={`${-pad} ${-pad} ${spec.width + 2 * pad} ${spec.length + 2 * pad}`}
       onClick={
         onClickPoint
           ? (e) => {
               const r = e.currentTarget.getBoundingClientRect();
               const x =
-                -PAD + ((e.clientX - r.left) / r.width) * (spec.width + 2 * PAD);
+                -pad + ((e.clientX - r.left) / r.width) * (spec.width + 2 * pad);
               const y =
-                -PAD + ((e.clientY - r.top) / r.height) * (spec.length + 2 * PAD);
+                -pad + ((e.clientY - r.top) / r.height) * (spec.length + 2 * pad);
               onClickPoint(x, y);
             }
           : undefined
       }
     >
+      <rect
+        x={-pad}
+        y={-pad}
+        width={spec.width + 2 * pad}
+        height={spec.length + 2 * pad}
+        className="minimap-surround"
+      />
       <rect
         x={0}
         y={0}
@@ -52,4 +61,24 @@ export default function Minimap({
       {children}
     </svg>
   );
+}
+
+/** Where did a ground bounce land relative to the lines?
+ *  Tennis: outside the doubles court = out; inside but beyond the singles
+ *  sidelines = alley (out in singles play). Padel: walls keep everything in;
+ *  slight out-of-bounds values are calibration noise. */
+export function bounceStatus(
+  spec: CourtSpec,
+  x: number,
+  y: number,
+): "in" | "alley" | "out" {
+  const eps = 0.05; // lines count as in
+  if (spec.sport === "tennis") {
+    if (x < -eps || x > spec.width + eps || y < -eps || y > spec.length + eps)
+      return "out";
+    const alley = 1.372;
+    if (x < alley - eps || x > spec.width - alley + eps) return "alley";
+    return "in";
+  }
+  return "in";
 }

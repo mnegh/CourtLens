@@ -31,6 +31,12 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 select(Rally).where(Rally.clip_id == clip_id).order_by(Rally.index)
             )
         )
+        from courtlens.db.models import Calibration
+
+        cal = s.exec(
+            select(Calibration).where(Calibration.clip_id == clip_id)
+        ).first()
+        sport = cal.sport if cal else "padel"
 
     ev_dicts = []
     for ev in events:
@@ -52,7 +58,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     scoreboard = ScoreboardDrawer(
         [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
     )
-    spec = get_spec("padel")
+    spec = get_spec(sport)
     minimap = MinimapPip(
         spec.lines, spec.width, spec.length,
         [
@@ -61,6 +67,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if ev.type == "floor_bounce"
         ],
         track["width"], track["height"],
+        sport=sport,
     )
 
     def draw(frame: np.ndarray, idx: int) -> np.ndarray:
