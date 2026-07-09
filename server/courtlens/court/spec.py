@@ -32,7 +32,11 @@ class WallPlane:
     # described by the axis it spans and its height.
     origin: Point3
     normal: Point3
-    height: float
+    height: float  # total playable height (glass + mesh) — contact bound
+    glass_height: float = 0.0  # solid-glass portion; above it is mesh
+    # (real side walls also step 3m->2m glass near the corners; the flat
+    # glass_height here is the mid-wall value — enough for classification,
+    # revisit if rebound physics ever needs the stepped profile)
 
 
 @dataclass(frozen=True)
@@ -118,11 +122,14 @@ def _padel() -> CourtSpec:
         ((W, L, 0), (W, L, GLASS_H)),
     ]
 
+    # Playable wall extent: back = 3m glass + 1m mesh (4m total); sides =
+    # stepped glass near the corners + mesh along the middle, playable to 4m.
+    TOTAL_H = 4.0
     walls = [
-        WallPlane("back_near", (0, 0, 0), (0, 1, 0), GLASS_H),
-        WallPlane("back_far", (0, L, 0), (0, -1, 0), GLASS_H),
-        WallPlane("side_left", (0, 0, 0), (1, 0, 0), GLASS_H),
-        WallPlane("side_right", (W, 0, 0), (-1, 0, 0), GLASS_H),
+        WallPlane("back_near", (0, 0, 0), (0, 1, 0), TOTAL_H, glass_height=GLASS_H),
+        WallPlane("back_far", (0, L, 0), (0, -1, 0), TOTAL_H, glass_height=GLASS_H),
+        WallPlane("side_left", (0, 0, 0), (1, 0, 0), TOTAL_H, glass_height=2.0),
+        WallPlane("side_right", (W, 0, 0), (-1, 0, 0), TOTAL_H, glass_height=2.0),
     ]
 
     return CourtSpec(

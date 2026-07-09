@@ -7,6 +7,7 @@ work naturally; the API process only enqueues jobs.
 import time
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlmodel import select
 
@@ -55,7 +56,29 @@ CHAIN = {
 STAGE_DONE_STATUS = {stage: "ready" for stage in STAGES}
 
 
+def _code_fingerprint() -> float:
+    """Newest mtime across the server package — cheap staleness signal."""
+    root = Path(__file__).resolve().parent
+    return max(p.stat().st_mtime for p in root.rglob("*.py"))
+
+
+_STARTUP_FINGERPRINT = None
+
+
 def _claim_next_job() -> Job | None:
+    # Refuse to run stale code: four incidents of forgotten workers silently
+    # processing jobs with outdated stages/logic. Exiting is the fix — the
+    # supervisor (make dev / the operator) restarts with current code.
+    global _STARTUP_FINGERPRINT
+    current = _code_fingerprint()
+    if _STARTUP_FINGERPRINT is None:
+        _STARTUP_FINGERPRINT = current
+    elif current > _STARTUP_FINGERPRINT:
+        print(
+            "[worker] source changed since startup — exiting so a fresh "
+            "worker picks up the new code (restart me)."
+        )
+        raise SystemExit(3)
     with session() as s:
         job = s.exec(
             select(Job).where(Job.status == "pending").order_by(Job.created_at)
