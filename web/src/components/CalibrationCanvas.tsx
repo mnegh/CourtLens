@@ -193,6 +193,27 @@ export default function CalibrationCanvas({
           snap clicks to line intersections
         </label>
         <div className="calib-actions">
+          {sport === "tennis" && (
+            <button
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setError(null);
+                try {
+                  const cal = await api.autoCalibration(clip.id, sport);
+                  setResult(cal);
+                  setPoints(cal.points);
+                  onCalibrated?.(cal);
+                } catch (e) {
+                  setError(String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              ✨ Auto-detect
+            </button>
+          )}
           <button
             onClick={() => {
               setPoints({});

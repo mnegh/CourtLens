@@ -158,6 +158,37 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
                 asdict(result), (clip.width, clip.height), spec)}
 
 
+@router.post("/clips/{clip_id}/calibration/auto")
+def auto_calibration(clip_id: str, sport: str = "tennis") -> dict:
+    """Zero-click calibration: detect court keypoints with the pretrained
+    model, then run the same snap-refine + calibrate path as manual clicks."""
+    import cv2
+
+    from courtlens.models_ml.court_keypoints import CourtKeypointDetector
+
+    if sport != "tennis":
+        raise HTTPException(422, "auto-detection currently supports tennis only")
+    if not CourtKeypointDetector.available():
+        raise HTTPException(
+            503, "court keypoint weights missing (scripts/download_weights.py)"
+        )
+    frame = clip_dir(clip_id) / "frame_0.00.jpg"
+    if not frame.exists():
+        get_frame(clip_id, 0.0)
+    img = cv2.imread(str(frame))
+    if img is None:
+        raise HTTPException(409, "clip not ingested yet")
+    points = CourtKeypointDetector().detect(img)
+    if len(points) < 6:
+        raise HTTPException(
+            422, f"only {len(points)} confident keypoints detected — "
+            "calibrate manually"
+        )
+    return create_calibration(
+        clip_id, CalibrationRequest(sport=sport, points=points, refine=True)
+    )
+
+
 @router.get("/clips/{clip_id}/calibration")
 def get_calibration(clip_id: str) -> dict:
     with session() as s:

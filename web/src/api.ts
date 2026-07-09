@@ -203,6 +203,10 @@ export const api = {
     ),
   courtSpec: (sport: string) =>
     fetch(`/api/court/${sport}`).then((r) => json<CourtSpec>(r)),
+  autoCalibration: (clipId: string, sport: string) =>
+    fetch(`/api/clips/${clipId}/calibration/auto?sport=${sport}`, {
+      method: "POST",
+    }).then((r) => json<CalibrationData>(r)),
   getCalibration: (clipId: string) =>
     fetch(`/api/clips/${clipId}/calibration`).then((r) =>
       r.status === 404 ? null : json<CalibrationData>(r),
