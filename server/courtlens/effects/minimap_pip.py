@@ -50,7 +50,13 @@ class MinimapPip:
         self.base = base
 
     def _px(self, x: float, y: float) -> tuple[int, int]:
-        return (int((x + MARGIN_M) * self.sx), int((y + MARGIN_M) * self.sy))
+        # Camera side (y=0) at the bottom: court coords are right-handed
+        # (x = camera's right), so drawing y downward would mirror the court
+        # left/right vs the video.
+        return (
+            int((x + MARGIN_M) * self.sx),
+            int((self.court_l - y + MARGIN_M) * self.sy),
+        )
 
     def _dot_color(self, x: float, y: float) -> tuple[int, int, int]:
         if self.sport != "tennis":

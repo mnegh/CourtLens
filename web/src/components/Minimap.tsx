@@ -4,7 +4,10 @@ export const MINIMAP_PAD = 2.0; // meters of out-of-court margin shown
 
 /** Top-down court diagram with a margin so out-of-court bounces are visible.
  *  Ground lines only (z components dropped). Optionally highlights one
- *  keypoint (calibration guide); `children` render in court coordinates. */
+ *  keypoint (calibration guide); `children` render in court coordinates.
+ *  Drawn with the camera side (y=0) at the BOTTOM: court coords are
+ *  right-handed (x = camera's right) while screens are y-down, so rendering
+ *  y downward would mirror the court left/right vs the video. */
 export default function Minimap({
   spec,
   pad = MINIMAP_PAD,
@@ -30,7 +33,9 @@ export default function Minimap({
               const x =
                 -pad + ((e.clientX - r.left) / r.width) * (spec.width + 2 * pad);
               const y =
-                -pad + ((e.clientY - r.top) / r.height) * (spec.length + 2 * pad);
+                spec.length +
+                pad -
+                ((e.clientY - r.top) / r.height) * (spec.length + 2 * pad);
               onClickPoint(x, y);
             }
           : undefined
@@ -43,22 +48,24 @@ export default function Minimap({
         height={spec.length + 2 * pad}
         className="minimap-surround"
       />
-      <rect
-        x={0}
-        y={0}
-        width={spec.width}
-        height={spec.length}
-        className="minimap-floor"
-      />
-      {spec.lines
-        .filter(([a, b]) => a[2] === 0 && b[2] === 0)
-        .map(([a, b], i) => (
-          <line key={i} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} className="minimap-line" />
-        ))}
-      {kp && kp.xyz && (
-        <circle cx={kp.xyz[0]} cy={kp.xyz[1]} r={0.45} className="minimap-highlight" />
-      )}
-      {children}
+      <g transform={`translate(0 ${spec.length}) scale(1 -1)`}>
+        <rect
+          x={0}
+          y={0}
+          width={spec.width}
+          height={spec.length}
+          className="minimap-floor"
+        />
+        {spec.lines
+          .filter(([a, b]) => a[2] === 0 && b[2] === 0)
+          .map(([a, b], i) => (
+            <line key={i} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} className="minimap-line" />
+          ))}
+        {kp && kp.xyz && (
+          <circle cx={kp.xyz[0]} cy={kp.xyz[1]} r={0.45} className="minimap-highlight" />
+        )}
+        {children}
+      </g>
     </svg>
   );
 }
