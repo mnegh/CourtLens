@@ -42,3 +42,8 @@ packages = ["server/courtlens"]
 
 [tool.pytest.ini_options]
 testpaths = ["server/tests"]
+
+[dependency-groups]
+dev = [
+    "yt-dlp>=2026.7.4",
+]

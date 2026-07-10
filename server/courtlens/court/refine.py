@@ -51,11 +51,11 @@ def snap_to_line_intersection(
     if patch.size == 0:
         return None
 
-    # Whiteness = bright AND unsaturated. The blue channel separates white
-    # lines from warm surfaces (clay/hard court) far better than gray.
-    b = patch[:, :, 0].astype(np.float32)
-    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    score = np.minimum(b, gray)
+    # Whiteness = bright AND unsaturated = high MIN channel. White has all
+    # channels high; any colored surface (clay, grass, blue padel court)
+    # has at least one low channel. (The old blue-channel score was blind
+    # on blue courts, where blue saturates everywhere.)
+    score = patch.min(axis=2).astype(np.float32)
     thr = max(140.0, float(score.mean() + 1.5 * score.std()))
     mask = (score >= thr).astype(np.uint8) * 255
     if mask.sum() < 15 * 255:
