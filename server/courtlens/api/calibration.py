@@ -76,8 +76,11 @@ def _refine_points(
     img = cv2.imread(str(frame_path))
     if img is None:
         return points
+    # Refine only keypoints that were actually provided — inventing new ones
+    # from reprojections lets spurious snaps (e.g. at net-post bases) pollute
+    # the solve.
     line_keys = [
-        k for k in spec.keypoints if spec.keypoints[k].xyz[2] == 0.0
+        k for k in points if spec.keypoints[k].xyz[2] == 0.0
     ]
     current = dict(points)
     for it in range(iterations):
@@ -92,6 +95,7 @@ def _refine_points(
         rv, tv = np.array(res.rvec), np.array(res.tvec)
         roi = 40 if it == 0 else 22
         snapped = {}
+        n_snapped = 0
         for kid in line_keys:
             xyz = np.array([spec.keypoints[kid].xyz], dtype=np.float64)
             proj, _ = cv2.projectPoints(xyz, rv, tv, k, dist)
@@ -101,11 +105,12 @@ def _refine_points(
             s = snap_to_line_intersection(img, (u, v), roi=roi)
             if s:
                 snapped[kid] = (round(s[0], 2), round(s[1], 2))
+                n_snapped += 1
         # keep user-supplied non-line points (net posts etc.) as-is
         for kid, p in points.items():
             if kid not in line_keys:
                 snapped.setdefault(kid, p)
-        if len([k for k in snapped if k in line_keys]) < 6:
+        if n_snapped < 4:
             return current  # too few snaps to trust; keep last good set
         current = snapped
     return current
@@ -160,32 +165,72 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
 
 @router.post("/clips/{clip_id}/calibration/auto")
 def auto_calibration(clip_id: str, sport: str = "tennis") -> dict:
-    """Zero-click calibration: detect court keypoints with the pretrained
-    model, then run the same snap-refine + calibrate path as manual clicks."""
+    """Zero-click calibration: ensemble of court keypoint detectors propose
+    points; each proposal (raw and snap-refined) is calibrated and the best
+    physically-sane solve wins."""
     import cv2
 
+    from courtlens.court.calibrate import pose_is_sane
     from courtlens.models_ml.court_keypoints import CourtKeypointDetector
 
-    if sport != "tennis":
-        raise HTTPException(422, "auto-detection currently supports tennis only")
-    if not CourtKeypointDetector.available():
-        raise HTTPException(
-            503, "court keypoint weights missing (scripts/download_weights.py)"
-        )
     frame = clip_dir(clip_id) / "frame_0.00.jpg"
     if not frame.exists():
         get_frame(clip_id, 0.0)
     img = cv2.imread(str(frame))
     if img is None:
         raise HTTPException(409, "clip not ingested yet")
-    points = CourtKeypointDetector().detect(img)
-    if len(points) < 6:
+
+    # Multi-frame sampling: players occlude lines in single frames
+    frames = [img]
+    cap = cv2.VideoCapture(str(clip_dir(clip_id) / "video.mp4"))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    for t in (0.25, 0.5, 0.75):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * t))
+        ok, f = cap.read()
+        if ok:
+            frames.append(f)
+    cap.release()
+
+    proposals = []
+    try:
+        from courtlens.models_ml.court_hrnet import CourtHRNet
+
+        if CourtHRNet.available():
+            proposals.append(CourtHRNet().detect_multi(frames, sport))
+    except Exception:
+        pass
+    if sport == "tennis" and CourtKeypointDetector.available():
+        proposals.append(CourtKeypointDetector().detect_multi(frames))
+    proposals = [p for p in proposals if len(p) >= 6]
+    if not proposals:
         raise HTTPException(
-            422, f"only {len(points)} confident keypoints detected — "
-            "calibrate manually"
+            422, "no detector produced enough keypoints — calibrate manually"
         )
+
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+    spec = get_spec(sport)
+    candidates = []
+    for p in proposals:
+        candidates.append(p)
+        candidates.append(
+            _refine_points(spec, p, frame, (clip.width, clip.height))
+        )
+    best_points, best_err = None, None
+    for cand in candidates:
+        try:
+            res = calibrate(spec, cand, (clip.width, clip.height))
+        except ValueError:
+            continue
+        if not pose_is_sane(res, spec):
+            continue
+        err = res.pose_reproj_error_px or 1e9
+        if best_err is None or err < best_err:
+            best_points, best_err = cand, err
+    if best_points is None:
+        raise HTTPException(422, "auto-calibration failed — calibrate manually")
     return create_calibration(
-        clip_id, CalibrationRequest(sport=sport, points=points, refine=True)
+        clip_id, CalibrationRequest(sport=sport, points=best_points, refine=False)
     )
 
 

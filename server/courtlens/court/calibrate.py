@@ -252,6 +252,18 @@ def calibrate(
     )
 
 
+def pose_is_sane(result: "CalibrationResult", spec: CourtSpec) -> bool:
+    """Physically plausible solve: camera behind a baseline at real height.
+    Least-squares can reach absurd minima (cameras hundreds of meters out)
+    with slightly lower residuals — never prefer those."""
+    cam = result.camera_position
+    if cam is None:
+        return False
+    x, y, z = cam
+    behind = y < 2.0 or y > spec.length - 2.0
+    return behind and 1.5 < z < 25.0 and -30.0 < x < spec.width + 30.0 and abs(y) < 80.0
+
+
 def image_to_court(
     h_court_from_image: list[list[float]], points_px: np.ndarray
 ) -> np.ndarray:

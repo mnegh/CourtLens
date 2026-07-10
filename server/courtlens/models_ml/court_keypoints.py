@@ -16,7 +16,7 @@ from courtlens.models_ml.court_heatmap_net import CourtHeatmapNet
 
 WEIGHTS = WEIGHTS_DIR / "court_keypoints_tennis.pt"
 INP_W, INP_H = 640, 360
-CONF_THRESHOLD = 0.35
+CONF_THRESHOLD = 0.25  # keep marginal peaks; calibration outlier-drop decides
 
 # Model channel index -> our tennis CourtSpec keypoint id
 # (their reference: "top" = far here; calibrate() flips if needed)
@@ -42,7 +42,9 @@ class CourtKeypointDetector:
         return weights.exists()
 
     @torch.no_grad()
-    def detect(self, frame_bgr: np.ndarray) -> dict[str, tuple[float, float]]:
+    def detect(
+        self, frame_bgr: np.ndarray, conf_threshold: float = CONF_THRESHOLD
+    ) -> dict[str, tuple[float, float]]:
         """Frame -> {keypoint_id: (u, v)} in source pixels (confident ones only)."""
         h, w = frame_bgr.shape[:2]
         inp = cv2.resize(frame_bgr, (INP_W, INP_H)).astype(np.float32) / 255.0
@@ -54,8 +56,43 @@ class CourtKeypointDetector:
         for ch, kid in KP_MAP.items():
             hm = heat[ch]
             conf = float(hm.max())
-            if conf < CONF_THRESHOLD:
+            if conf < conf_threshold:
                 continue
             y, x = np.unravel_index(int(hm.argmax()), hm.shape)
-            points[kid] = (float(x) * sx, float(y) * sy)
+            # subpixel: intensity-weighted centroid of a 7x7 window around the
+            # peak (argmax alone quantizes to 2px at 1280-wide sources)
+            y0, y1 = max(y - 3, 0), min(y + 4, hm.shape[0])
+            x0, x1 = max(x - 3, 0), min(x + 4, hm.shape[1])
+            win = hm[y0:y1, x0:x1]
+            ys, xs = np.mgrid[y0:y1, x0:x1]
+            wsum = float(win.sum())
+            if wsum > 1e-6:
+                xf = float((xs * win).sum() / wsum)
+                yf = float((ys * win).sum() / wsum)
+            else:
+                xf, yf = float(x), float(y)
+            points[kid] = (xf * sx, yf * sy)
         return points
+
+    def detect_multi(
+        self, frames_bgr: list[np.ndarray], conf_threshold: float = CONF_THRESHOLD
+    ) -> dict[str, tuple[float, float]]:
+        """Median of per-frame detections — robust to a player standing on a
+        line in any single frame. Keypoints detected in <half the frames are
+        dropped. Retries at a lower threshold when few keypoints survive
+        (dark courts push heatmap peaks down)."""
+        per_kid: dict[str, list] = {}
+        for f in frames_bgr:
+            for kid, uv in self.detect(f, conf_threshold).items():
+                per_kid.setdefault(kid, []).append(uv)
+        out = {}
+        need = max(1, len(frames_bgr) // 2)
+        for kid, uvs in per_kid.items():
+            if len(uvs) >= need:
+                a = np.array(uvs)
+                out[kid] = (float(np.median(a[:, 0])), float(np.median(a[:, 1])))
+        if len(out) < 10 and conf_threshold > 0.12:
+            lower = self.detect_multi(frames_bgr, conf_threshold=0.1)
+            if len(lower) > len(out):
+                return lower
+        return out

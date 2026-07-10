@@ -193,7 +193,7 @@ export default function CalibrationCanvas({
           snap clicks to line intersections
         </label>
         <div className="calib-actions">
-          {sport === "tennis" && (
+          {(
             <button
               disabled={busy}
               onClick={async () => {
