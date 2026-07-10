@@ -28,6 +28,40 @@ BASE_GATE_PX = 60.0  # acceptance radius at 1-frame gap (1080p-ish scale)
 GATE_PER_FRAME = 40.0  # gate growth per missed frame
 MAX_GAP = 5  # frames: longer gaps end a segment
 MIN_SEGMENT = 4  # segments shorter than this are dropped as noise
+
+STATIC_RUN_FRAMES = 8  # consecutive near-motionless detections = distractor
+STATIC_RUN_PX = 2.5  # per-frame displacement below this counts as motionless
+
+
+def suppress_static_runs(detections: list) -> tuple[list, int]:
+    """Drop runs of >=STATIC_RUN_FRAMES near-motionless detections.
+
+    The fine-tuned detector falls back to spare balls lying near the net
+    when the in-play ball is truly invisible (far-court amateur padel).
+    An in-play ball never hovers within ~2px for 8+ frames — even a lob
+    apex keeps horizontal motion — so these runs are distractors, not
+    track candidates. Balls at rest between rallies are also dropped,
+    which is correct: they are not in play.
+    """
+    out = list(detections)
+    dropped = 0
+    i = 0
+    n = len(out)
+    while i < n:
+        if out[i] is None:
+            i += 1
+            continue
+        j = i
+        while (j + 1 < n and out[j + 1] is not None
+               and np.hypot(out[j + 1][0] - out[j][0],
+                            out[j + 1][1] - out[j][1]) < STATIC_RUN_PX):
+            j += 1
+        if j - i + 1 >= STATIC_RUN_FRAMES:
+            for k in range(i, j + 1):
+                out[k] = None
+                dropped += 1
+        i = j + 1
+    return out, dropped
 NEW_SEG_CONSISTENT = 3  # consecutive mutually-consistent rejects start a new segment
 
 
@@ -271,6 +305,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     if hull is not None:
         raw["detections"], n_dropped = apply_play_mask(raw["detections"], hull)
         print(f"[build_track] {clip_id}: play-area mask dropped {n_dropped} detections")
+    raw["detections"], n_static = suppress_static_runs(raw["detections"])
+    if n_static:
+        print(f"[build_track] {clip_id}: static-run filter dropped {n_static} detections")
     on_progress(0.1)
     points, segments, accepted, points_raw = build_track(
         raw["detections"], raw["width"], raw["fps"]

@@ -14,6 +14,8 @@ import cv2
 from courtlens.config import WEIGHTS_DIR, clip_dir
 from courtlens.models_ml.wasb import FRAMES_IN, BallDetector
 
+# fine-tuned multi-sport weights (train_ball.py) win over the tennis pretrain
+WEIGHTS_FINETUNED = WEIGHTS_DIR / "wasb_ball.pt"
 WEIGHTS = WEIGHTS_DIR / "wasb_tennis.pth.tar"
 BATCH_WINDOWS = 8
 
@@ -23,11 +25,12 @@ _detector: BallDetector | None = None
 def _get_detector() -> BallDetector:
     global _detector
     if _detector is None:
-        if not WEIGHTS.exists():
+        weights = WEIGHTS_FINETUNED if WEIGHTS_FINETUNED.exists() else WEIGHTS
+        if not weights.exists():
             raise RuntimeError(
-                f"ball weights missing at {WEIGHTS} — run scripts/download_weights.py"
+                f"ball weights missing at {weights} — run scripts/download_weights.py"
             )
-        _detector = BallDetector(WEIGHTS)
+        _detector = BallDetector(weights)
     return _detector
 
 
