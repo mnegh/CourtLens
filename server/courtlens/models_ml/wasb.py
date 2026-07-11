@@ -18,6 +18,10 @@ from courtlens.models_ml.hrnet import HRNet
 INP_W, INP_H = 512, 288
 FRAMES_IN = 3
 SCORE_THRESHOLD = 0.5
+# Candidate blobs down to this peak are kept for trajectory-gated recovery:
+# the tracker's Kalman prediction decides whether a faint blob is the ball.
+CANDIDATE_THRESHOLD = 0.2
+MAX_CANDIDATES = 3
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -54,22 +58,34 @@ WASB_CFG = {
 }
 
 
-def _best_blob(hm: np.ndarray) -> tuple[float, float, float] | None:
-    """Heatmap-weighted centroid of the highest-scoring connected component."""
-    if hm.max() <= SCORE_THRESHOLD:
-        return None
-    _, hm_th = cv2.threshold(hm, SCORE_THRESHOLD, 1, cv2.THRESH_BINARY)
+def _blobs(hm: np.ndarray) -> list[tuple[float, float, float]]:
+    """Heatmap-weighted centroids of connected components above the candidate
+    threshold, as (x, y, peak) sorted by peak desc, at most MAX_CANDIDATES.
+
+    peak (the component's max heatmap value, in [0, 1]) is the confidence:
+    >= SCORE_THRESHOLD is a standalone detection, below that the blob is only
+    trusted when it matches the tracker's trajectory prediction."""
+    if hm.max() <= CANDIDATE_THRESHOLD:
+        return []
+    _, hm_th = cv2.threshold(hm, CANDIDATE_THRESHOLD, 1, cv2.THRESH_BINARY)
     n_labels, labels = cv2.connectedComponents(hm_th.astype(np.uint8))
-    best = None
+    out = []
     for m in range(1, n_labels):
         ys, xs = np.where(labels == m)
         ws = hm[ys, xs]
-        score = float(ws.sum())
-        if best is None or score > best[2]:
-            x = float((xs * ws).sum() / ws.sum())
-            y = float((ys * ws).sum() / ws.sum())
-            best = (x, y, score)
-    return best
+        x = float((xs * ws).sum() / ws.sum())
+        y = float((ys * ws).sum() / ws.sum())
+        out.append((x, y, float(ws.max())))
+    out.sort(key=lambda b: b[2], reverse=True)
+    return out[:MAX_CANDIDATES]
+
+
+def _best_blob(hm: np.ndarray) -> tuple[float, float, float] | None:
+    """Top standalone detection (peak >= SCORE_THRESHOLD), or None."""
+    blobs = _blobs(hm)
+    if blobs and blobs[0][2] > SCORE_THRESHOLD:
+        return blobs[0]
+    return None
 
 
 class BallDetector:
@@ -95,8 +111,9 @@ class BallDetector:
     @torch.no_grad()
     def detect_windows(
         self, windows: list[list[np.ndarray]], src_size: tuple[int, int]
-    ) -> list[tuple[float, float, float] | None]:
-        """Batch of 3-frame windows -> flat per-frame detections in source pixels.
+    ) -> list[list[tuple[float, float, float]]]:
+        """Batch of 3-frame windows -> flat per-frame candidate lists in source
+        pixels, each [(x, y, peak), ...] sorted by peak desc (may be empty).
 
         src_size: (width, height) of the original frames.
         """
@@ -104,11 +121,10 @@ class BallDetector:
         out = self.model(batch)[0]  # scale 0 -> B x 3 x INP_H x INP_W
         hms = torch.sigmoid(out).cpu().numpy()
         sx, sy = src_size[0] / INP_W, src_size[1] / INP_H
-        results: list[tuple[float, float, float] | None] = []
+        results: list[list[tuple[float, float, float]]] = []
         for b in range(hms.shape[0]):
             for c in range(hms.shape[1]):
-                blob = _best_blob(hms[b, c])
                 results.append(
-                    (blob[0] * sx, blob[1] * sy, blob[2]) if blob else None
+                    [(x * sx, y * sy, s) for x, y, s in _blobs(hms[b, c])]
                 )
         return results

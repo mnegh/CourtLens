@@ -108,6 +108,14 @@ def fit_shot(
         return None
     if not res.success and res.status <= 0:
         return None
+    # A fitted velocity pinned at the box bounds is the optimizer escaping
+    # along the monocular depth/scale ambiguity, not a measurement — the
+    # repeated ~170 km/h "shots" in amateur rallies were exactly this.
+    margin = 0.02 * (hi[3:6] - lo[3:6])
+    if np.any(res.x[3:6] <= lo[3:6] + margin) or np.any(
+        res.x[3:6] >= hi[3:6] - margin
+    ):
+        return None
     err = float(np.sqrt(np.mean(res.fun[:-1].reshape(-1, 2) ** 2)))  # drop prior term
     p0, v0, k_m = res.x[:3], res.x[3:6], float(res.x[6])
     return {

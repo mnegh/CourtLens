@@ -49,15 +49,35 @@ class EventClassifier:
                     p = probs[i][ci]
                     if p < PROB_THRESHOLD:
                         continue
-                    # local maximum within the NMS window
-                    neighborhood = [
+                    # local maximum within the NMS window; on probability
+                    # plateaus only the first frame survives (strictly
+                    # greater than every earlier neighbor, >= later ones)
+                    before = [
                         by_frame[g][ci]
-                        for g in range(f - NMS_WINDOW, f + NMS_WINDOW + 1)
+                        for g in range(f - NMS_WINDOW, f)
                         if g in by_frame
                     ]
-                    if p >= max(neighborhood):
+                    after = [
+                        by_frame[g][ci]
+                        for g in range(f + 1, f + NMS_WINDOW + 1)
+                        if g in by_frame
+                    ]
+                    if all(p > q for q in before) and all(p >= q for q in after):
                         events.append(
                             {"frame": f, "type": etype, "confidence": round(float(p), 3)}
                         )
         events.sort(key=lambda ev: ev["frame"])
-        return events
+        # cross-class NMS: one physical kink often fires both classes on
+        # neighboring frames (a bounce->hit sequence needs >=10 frames at
+        # rally speeds); keep the higher-confidence reading, hits on ties
+        merged: list[dict] = []
+        for ev in events:
+            if merged and ev["frame"] - merged[-1]["frame"] < NMS_WINDOW:
+                prev = merged[-1]
+                if (ev["confidence"], ev["type"] == "hit") > (
+                    prev["confidence"], prev["type"] == "hit"
+                ):
+                    merged[-1] = ev
+            else:
+                merged.append(ev)
+        return merged

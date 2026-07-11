@@ -66,7 +66,12 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 "call": call,
             }
         )
-    shot_dicts = [{"hit_frame": sh.hit_frame, "speed_kmh": sh.speed_kmh} for sh in shots]
+    # displayed speed: the 3D physics fit is free of ground-plane parallax,
+    # so it wins over the homography estimate whenever it converged
+    shot_dicts = [
+        {"hit_frame": sh.hit_frame, "speed_kmh": sh.speed_kmh_3d or sh.speed_kmh}
+        for sh in shots
+    ]
 
     trail = TrailDrawer(points, track["segments"], track["width"])
     impact = ImpactDrawer(ev_dicts, shot_dicts, track["width"])

@@ -27,6 +27,9 @@ MIN_FIT_FRAMES = 3
 # height projects toward the horizon), not measurements. Padel smashes top
 # out well under this.
 MAX_PLAUSIBLE_KMH = 220.0
+# Below this the track is not following a just-hit ball (stuck on a distractor
+# or a stationary interpolation) — no shot leaves the racket this slow.
+MIN_PLAUSIBLE_KMH = 5.0
 
 
 # NOTE: the post-hit window deliberately ignores segment boundaries — racket
@@ -41,7 +44,11 @@ def compute_shots(clip_id: str) -> int:
     if not track_file.exists():
         return 0
     track = json.loads(track_file.read_text())
-    points, segments, fps = track["points"], track["segments"], track["fps"]
+    # raw (gated + interpolated, unsmoothed) points: the smoother's warm-up
+    # bias sits exactly at segment starts, which post-hit windows usually are;
+    # the velocity fit averages the jitter out itself
+    points = track.get("points_raw") or track["points"]
+    segments, fps = track["segments"], track["fps"]
 
     mapper = None
     with session() as s:
@@ -74,15 +81,18 @@ def compute_shots(clip_id: str) -> int:
         ts = np.array(frames, dtype=np.float64) / fps
 
         def fit_speed(coords: np.ndarray) -> tuple[float, float]:
-            """Linear fit of cumulative path length vs time -> (speed, r2)."""
-            d = np.concatenate(
-                [[0.0], np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
-            )
+            """Linear velocity fit per axis -> (|velocity|, r2).
+
+            Unlike a cumulative path-length fit — whose distance is monotone
+            even for pure jitter, so its r2 is always high — jitter averages
+            out here and a near-static track fits a zero-velocity line with
+            r2 ~ 0 instead of reporting garbage at high confidence."""
             a = np.vstack([ts - ts[0], np.ones_like(ts)]).T
-            (slope, _), res, *_ = np.linalg.lstsq(a, d, rcond=None)
-            ss_tot = float(((d - d.mean()) ** 2).sum())
-            r2 = 1.0 - float(res[0]) / ss_tot if len(res) and ss_tot > 0 else 0.0
-            return float(slope), max(0.0, min(1.0, r2))
+            sol, res, *_ = np.linalg.lstsq(a, coords, rcond=None)
+            ss_res = float(res.sum()) if len(res) else 0.0
+            ss_tot = float(((coords - coords.mean(axis=0)) ** 2).sum())
+            r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+            return float(np.linalg.norm(sol[0])), max(0.0, min(1.0, r2))
 
         speed_px, r2_px = fit_speed(px)
         speed_kmh = None
@@ -92,8 +102,8 @@ def compute_shots(clip_id: str) -> int:
             speed_ms, r2_c = fit_speed(court)
             speed_kmh = speed_ms * 3.6
             conf = r2_c * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
-            if speed_kmh > MAX_PLAUSIBLE_KMH:
-                speed_kmh = None  # parallax artifact, not a measurement
+            if not (MIN_PLAUSIBLE_KMH <= speed_kmh <= MAX_PLAUSIBLE_KMH):
+                speed_kmh = None  # parallax artifact / stuck track
                 conf = 0.0
 
         shots.append(

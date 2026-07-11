@@ -1,9 +1,13 @@
 """detect_ball stage: run WASB over every frame, write raw detections artifact.
 
 Artifact: <clip_dir>/ball_raw.json
-  {"fps": .., "width": .., "height": .., "detections": [[x, y, score] | null, ...]}
-indexed by frame number. Downstream stages (tracking) consume this file, so
-re-running tracking never needs the GPU again.
+  {"fps": .., "width": .., "height": ..,
+   "detections": [[x, y, score] | null, ...],      # top candidate >= 0.5
+   "candidates": [[[x, y, peak], ...], ...]}       # up to 3, peak >= 0.2
+indexed by frame number. Low-peak candidates exist for trajectory-gated
+recovery in build_track: the tracker's Kalman prediction decides whether a
+faint blob is the ball. Downstream stages consume this file, so re-running
+tracking never needs the GPU again.
 """
 
 import json
@@ -12,7 +16,7 @@ from typing import Callable
 import cv2
 
 from courtlens.config import WEIGHTS_DIR, clip_dir
-from courtlens.models_ml.wasb import FRAMES_IN, BallDetector
+from courtlens.models_ml.wasb import FRAMES_IN, SCORE_THRESHOLD, BallDetector
 
 # fine-tuned multi-sport weights (train_ball.py) win over the tennis pretrain
 WEIGHTS_FINETUNED = WEIGHTS_DIR / "wasb_ball.pt"
@@ -46,6 +50,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     detector = _get_detector()
     detections: list[list[float] | None] = []
+    candidates: list[list[list[float]]] = []
     window: list = []
     batch: list[list] = []
     n_read = 0
@@ -54,8 +59,10 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         nonlocal batch
         if not batch:
             return
-        for det in detector.detect_windows(batch, (width, height)):
-            detections.append(list(det) if det else None)
+        for cands in detector.detect_windows(batch, (width, height)):
+            candidates.append([list(c) for c in cands])
+            top = cands[0] if cands and cands[0][2] > SCORE_THRESHOLD else None
+            detections.append(list(top) if top else None)
         batch = []
 
     while True:
@@ -78,6 +85,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     flush()
     if tail:
         detections = detections[: n_read]  # drop padded outputs
+        candidates = candidates[: n_read]
     cap.release()
 
     artifact = {
@@ -85,6 +93,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         "width": width,
         "height": height,
         "detections": detections,
+        "candidates": candidates,
     }
     (cdir / "ball_raw.json").write_text(json.dumps(artifact))
     on_progress(1.0)

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from courtlens.pipeline.tracking import build_track
+from courtlens.pipeline.tracking import STATIC_RUN_FRAMES, build_track
 
 FPS = 60.0
 W = 1920
@@ -65,6 +65,53 @@ def test_long_gap_splits_segments():
     points, segments, _, _raw = build_track(dets, W, FPS)
     assert len(segments) == 2
     assert all(points[f] is None for f in range(50, 65))
+
+
+def test_faint_candidates_recovered_on_prediction():
+    """Frames where the ball only produced a sub-threshold blob are recovered
+    when the blob lies on the trajectory prediction."""
+    truth = parabola()
+    cands: list = [[[x, y, 0.9]] for x, y in truth]
+    for f in range(40, 44):  # faint stretch: peak below the 0.5 standalone bar
+        x, y = truth[f]
+        cands[f] = [[x + 2, y - 1, 0.3]]
+    points, segments, accepted, _raw = build_track(cands, W, FPS)
+    assert len(segments) == 1
+    for f in range(40, 44):
+        assert accepted[f]  # recovered as real detections, not interpolation
+        tx, ty = truth[f]
+        assert np.hypot(points[f][0] - tx, points[f][1] - ty) < 10
+
+
+def test_faint_candidates_never_seed_or_stray():
+    """Sub-threshold blobs far from the prediction (reflections, noise) are
+    ignored, and a track never starts from faint blobs alone."""
+    truth = parabola()
+    cands: list = [[[x, y, 0.9]] for x, y in truth]
+    for f in (30, 55):  # faint off-track noise alongside the real ball
+        cands[f] = [list(cands[f][0]), [truth[f][0] + 300, truth[f][1] - 200, 0.4]]
+    points, _, _, _raw = build_track(cands, W, FPS)
+    for f in (30, 55):
+        tx, ty = truth[f]
+        assert np.hypot(points[f][0] - tx, points[f][1] - ty) < 10
+
+    only_faint = [[[x, y, 0.3]] for x, y in truth]
+    points, segments, _, _raw = build_track(only_faint, W, FPS)
+    assert segments == []
+    assert all(p is None for p in points)
+
+
+def test_static_capture_cut_from_output():
+    """When the ball vanishes and a stationary distractor blob keeps feeding
+    the prediction gate, the motionless stretch must be cut from the track."""
+    truth = parabola(n=50)
+    cands: list = [[[x, y, 0.9]] for x, y in truth]
+    sx, sy = truth[-1]
+    for _ in range(40):  # static blob (spare ball) right where the track died
+        cands.append([[sx + 3, sy + 2, 0.4]])
+    points, segments, accepted, _raw = build_track(cands, W, FPS)
+    assert sum(1 for f in range(50, 90) if accepted[f]) < STATIC_RUN_FRAMES
+    assert all(s_end <= 55 for _s, s_end in segments)
 
 
 def test_wall_bounce_reversal_survives():
