@@ -112,6 +112,14 @@ def get_fx_video(clip_id: str) -> FileResponse:
     return FileResponse(path, media_type="video/mp4")
 
 
+@router.get("/{clip_id}/heatmap")
+def get_heatmap(clip_id: str) -> FileResponse:
+    path = clip_dir(clip_id) / "heatmap.png"
+    if not path.exists():
+        raise HTTPException(404, "heatmap not ready (run detect_players)")
+    return FileResponse(path, media_type="image/png")
+
+
 @router.get("/{clip_id}/jobs")
 def clip_jobs(clip_id: str) -> list[Job]:
     with session() as s:

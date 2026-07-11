@@ -206,11 +206,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cap.release()
 
     stats = _side_stats(frames, spec.length / 2, fps, STRIDE)
-    (cdir / "players.json").write_text(
-        json.dumps({"stride": STRIDE, "fps": fps,
-                    "frames": {str(k): v for k, v in frames.items()},
-                    "stats": stats})
-    )
+    artifact = {"stride": STRIDE, "fps": fps,
+                "frames": {str(k): v for k, v in frames.items()},
+                "stats": stats}
+    (cdir / "players.json").write_text(json.dumps(artifact))
+
+    from courtlens.effects.heatmap import render_heatmap
+
+    heat = render_heatmap(artifact, spec.lines, spec.width, spec.length)
+    if heat is not None:
+        cv2.imwrite(str(cdir / "heatmap.png"), heat)
     on_progress(1.0)
     print(f"[detect_players] {clip_id}: {sum(len(v) for v in frames.values())} "
           f"detections, near {stats['near']['distance_m']}m / "

@@ -1,53 +1,51 @@
-"""Person detection for player analytics (torchvision FasterRCNN, BSD-3).
+"""Person detection for player analytics (RF-DETR, Apache-2.0).
 
-FasterRCNN-MobileNetV3-FPN: COCO-pretrained, handles the small far-court
-players that SSDLite320 misses entirely (it downscales to 320px). Class 1 =
-person. Feet position = bottom-center of the box, which is what maps
-meaningfully to court coordinates.
+RF-DETR medium at 1152px inference resolution: the resolution is what
+matters — at the default input size a vertical 1080x1920 frame squashes the
+far-court player to ~10px and no detector finds them. Measured on the
+vertical tennis clip: FasterRCNN-MobileNetV3 0/3 far-player frames, RF-DETR
+@1152 2/3 (the miss is mid-air against the tree line), ~60ms/frame on the
+3080 Ti. COCO class 1 = person. Feet = bottom-center of the box.
+
+Weights auto-download to ~/.roboflow/models/ on first use. The compiled
+model is fixed to batch size 1, so frames are processed sequentially.
+Edge path (P6): rfdetr has ONNX export; or swap to YOLOX-nano per plan.
 """
 
-import numpy as np
-import torch
+import logging
 
-SCORE_THRESHOLD = 0.5
+import numpy as np
+
+logging.getLogger("rf-detr").setLevel(logging.ERROR)
+
+RESOLUTION = 1152  # must be divisible by 32; drives small-player recall
+SCORE_THRESHOLD = 0.4  # far players sit near 0.5; court gating culls junk
 PERSON_CLASS = 1
 
 
 class PersonDetector:
     def __init__(self, device: str | None = None):
-        from torchvision.models.detection import (
-            FasterRCNN_MobileNet_V3_Large_FPN_Weights,
-            fasterrcnn_mobilenet_v3_large_fpn,
-        )
+        from rfdetr import RFDETRMedium
 
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        weights = FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT
-        self.model = fasterrcnn_mobilenet_v3_large_fpn(weights=weights)
-        self.model.eval().to(self.device)
+        self.model = RFDETRMedium(resolution=RESOLUTION)
+        self.model.optimize_for_inference()
 
-    @torch.no_grad()
     def detect(self, frames_bgr: list[np.ndarray]) -> list[list[dict]]:
         """Batch of BGR frames -> per-frame [{box: [x1,y1,x2,y2], conf,
         feet: [u, v]}] for persons."""
-        batch = [
-            torch.from_numpy(f[:, :, ::-1].copy()).permute(2, 0, 1).float().div(255)
-            for f in frames_bgr
-        ]
-        batch = [t.to(self.device) for t in batch]
-        outputs = self.model(batch)
         results = []
-        for out in outputs:
+        for f in frames_bgr:
+            det = self.model.predict(np.ascontiguousarray(f[:, :, ::-1]),
+                                     threshold=SCORE_THRESHOLD)
             persons = []
-            for box, label, score in zip(
-                out["boxes"].cpu().numpy(),
-                out["labels"].cpu().numpy(),
-                out["scores"].cpu().numpy(),
-            ):
-                if label == PERSON_CLASS and score >= SCORE_THRESHOLD:
-                    x1, y1, x2, y2 = box.tolist()
+            for box, cls, score in zip(det.xyxy, det.class_id,
+                                       det.confidence):
+                if cls == PERSON_CLASS:
+                    x1, y1, x2, y2 = (float(v) for v in box)
                     persons.append(
                         {
-                            "box": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                            "box": [round(x1, 1), round(y1, 1),
+                                    round(x2, 1), round(y2, 1)],
                             "conf": round(float(score), 3),
                             "feet": [round((x1 + x2) / 2, 1), round(y2, 1)],
                         }
