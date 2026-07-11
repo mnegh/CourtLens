@@ -25,10 +25,10 @@ from courtlens.models_ml.stroke_features import STROKE_CLASSES, pose_features
 MODEL_PATH = WEIGHTS_DIR / "stroke_lgbm.txt"
 CROP_MARGIN = 0.35  # fraction of box size added around the player crop
 MIN_PROB = 0.45
-# below this box height the pose is systematically unreliable and the
-# classifier confidently misreads it (tennis far player at ~45px: every
-# shot called "serve"); padel far players at ~100px classify correctly
-MIN_BOX_H = 80
+# below this box height there isn't enough pixel signal for any pose model
+# (ViTPose+ small holds PCK 0.975 down to 45px — see eval_pose_small.py —
+# which unlocked tennis far players; KeypointRCNN needed 80)
+MIN_BOX_H = 40
 
 
 def _crop(frame: np.ndarray, box: list) -> np.ndarray | None:
@@ -134,6 +134,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             # ready_position = the crop shows no stroke (wrong player or
             # between shots) -> honest unknown rather than a guess
             shot.stroke = "unknown"
+            shot.stroke_confidence = None
         on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
 
     with session() as s:

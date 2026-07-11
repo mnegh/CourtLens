@@ -26,7 +26,9 @@ THETIS_GROUPS = {
     "smash": "serve",
 }
 
-MIN_KP_SCORE = 1.0  # keypointrcnn score units (logits-ish); below -> NaN
+# ViTPose scores are calibrated 0-1; GT visibility rows use 0/1/2 so this
+# threshold keeps labeled joints (vis >= 1) and drops unlabeled (0) either way
+MIN_KP_SCORE = 0.3  # below -> NaN
 
 
 def pose_features(kps: np.ndarray) -> np.ndarray | None:

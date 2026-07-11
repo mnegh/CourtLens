@@ -15,7 +15,7 @@ SKELETON = [
     (11, 13), (13, 15), (12, 14), (14, 16), # legs
     (0, 5), (0, 6),                          # neck-ish
 ]
-MIN_SCORE = 1.0  # keypointrcnn score units, matches stroke_features
+MIN_SCORE = 0.3  # ViTPose 0-1 score units, matches stroke_features
 NEAR_COLOR = (90, 200, 90)   # BGR green — near-side player
 FAR_COLOR = (220, 160, 60)   # BGR blue — far-side player
 JOINT_COLOR = (240, 240, 240)
