@@ -1,237 +1,189 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, Clip, Job } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { api, CalibrationData, Clip, Job } from "./api";
 import AnalysisView from "./components/AnalysisView";
 import CalibrationCanvas from "./components/CalibrationCanvas";
-import ScorePanel from "./components/ScorePanel";
+import Library from "./components/Library";
+import { Seg } from "./components/ui";
 
-function fmtDuration(s: number | null): string {
-  if (s == null) return "–";
-  const m = Math.floor(s / 60);
-  return `${m}:${Math.round(s % 60)
-    .toString()
-    .padStart(2, "0")}`;
-}
-
-function ClipRow({
-  clip,
-  selected,
-  onSelect,
-  onDelete,
-}: {
-  clip: Clip;
-  selected: boolean;
-  onSelect: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <li className={selected ? "clip-row selected" : "clip-row"} onClick={onSelect}>
-      <span className="clip-name">{clip.original_name}</span>
-      <span className={`badge status-${clip.status}`}>{clip.status}</span>
-      <span className="clip-meta">
-        {clip.fps ? `${Math.round(clip.fps)}fps · ` : ""}
-        {fmtDuration(clip.duration_s)}
-      </span>
-      <button
-        className="delete"
-        title="Delete clip"
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-      >
-        ✕
-      </button>
-    </li>
-  );
-}
-
-function JobProgress({ jobs }: { jobs: Job[] }) {
-  const active = jobs.find((j) => j.status === "running" || j.status === "pending");
-  const failed = jobs.find((j) => j.status === "error");
-  if (failed)
-    return (
-      <div className="job error">
-        {failed.stage} failed: {failed.error}
-      </div>
-    );
-  if (!active) return null;
-  return (
-    <div className="job">
-      <span>
-        {active.stage} {active.status === "pending" ? "(queued)" : ""}
-      </span>
-      <progress value={active.progress} max={1} />
-      <span>{Math.round(active.progress * 100)}%</span>
-    </div>
-  );
+function statusChip(clip: Clip, jobs: Job[]): { cls: string; label: string } {
+  const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
+  if (clip.status === "error") return { cls: "error", label: "ERROR" };
+  if (busy) return { cls: "analyzing", label: "ANALYZING" };
+  if (clip.status === "ingesting") return { cls: "ingesting", label: "INGESTING" };
+  if (clip.status === "uploaded") return { cls: "uploaded", label: "UPLOADED" };
+  return { cls: "ready", label: "READY" };
 }
 
 export default function App() {
   const [clips, setClips] = useState<Clip[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [jobsByClip, setJobsByClip] = useState<Record<string, Job[]>>({});
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [tab, setTab] = useState<"analysis" | "calibrate">("analysis");
+  const [cal, setCal] = useState<CalibrationData | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [tab, setTab] = useState<"video" | "calibrate" | "analysis" | "score">(
-    "video",
-  );
-  const fileInput = useRef<HTMLInputElement>(null);
-
-  const selected = clips.find((c) => c.id === selectedId) ?? null;
-
-  const refresh = useCallback(async () => {
-    const list = await api.listClips();
-    setClips(list);
-    return list;
-  }, []);
-
-  useEffect(() => {
-    refresh().then((list) => {
-      if (list.length > 0) setSelectedId((id) => id ?? list[0].id);
-    });
-  }, [refresh]);
-
   const [pollNonce, setPollNonce] = useState(0);
 
-  // Poll while the selected clip has unfinished jobs.
+  const open = clips.find((c) => c.id === openId) ?? null;
+
+  // Poll clips + jobs; fast while anything is running, slow when idle.
   useEffect(() => {
-    void pollNonce;
-    if (!selectedId) return;
     let stop = false;
+    let timer: number | undefined;
     const tick = async () => {
       if (stop) return;
-      const js = await api.clipJobs(selectedId);
-      if (stop) return;
-      setJobs(js);
-      const busy = js.some((j) => j.status === "pending" || j.status === "running");
-      if (busy) {
-        setTimeout(tick, 1000);
-      } else {
-        refresh();
+      try {
+        const list = await api.listClips();
+        if (stop) return;
+        setClips(list);
+        const entries = await Promise.all(
+          list.map(async (c) => [c.id, await api.clipJobs(c.id)] as const),
+        );
+        if (stop) return;
+        setJobsByClip(Object.fromEntries(entries));
+        const busy =
+          list.some((c) => c.status === "ingesting" || c.status === "uploaded") ||
+          entries.some(([, js]) =>
+            js.some((j) => j.status === "pending" || j.status === "running"),
+          );
+        timer = window.setTimeout(tick, busy ? 1500 : 8000);
+      } catch {
+        timer = window.setTimeout(tick, 5000);
       }
     };
     tick();
     return () => {
       stop = true;
+      window.clearTimeout(timer);
     };
-  }, [selectedId, refresh, pollNonce]);
+  }, [pollNonce]);
 
-  async function handleUpload(files: FileList | null) {
+  // Calibration status for the top-bar chip (refetched when leaving the
+  // calibrate tab so a fresh calibration shows up immediately).
+  useEffect(() => {
+    if (!openId) {
+      setCal(null);
+      return;
+    }
+    api
+      .getCalibration(openId)
+      .then(setCal)
+      .catch(() => setCal(null));
+  }, [openId, tab]);
+
+  const bumpPoll = useCallback(() => setPollNonce((v) => v + 1), []);
+
+  const handleUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
     try {
-      const clip = await api.uploadClip(files[0]);
-      await refresh();
-      setSelectedId(clip.id);
+      await api.uploadClip(files[0]);
+      bumpPoll();
     } finally {
       setUploading(false);
-      if (fileInput.current) fileInput.current.value = "";
     }
-  }
+  };
 
-  async function handleDelete(id: string) {
+  const handleDelete = async (id: string) => {
     await api.deleteClip(id);
-    const list = await refresh();
-    if (selectedId === id) setSelectedId(list[0]?.id ?? null);
-  }
+    if (openId === id) setOpenId(null);
+    bumpPoll();
+  };
+
+  const handleAnalyze = async (id: string) => {
+    await api.analyze(id);
+    bumpPoll();
+  };
+
+  const goLibrary = () => {
+    setOpenId(null);
+    setTab("analysis");
+  };
+
+  const openJobs = openId ? (jobsByClip[openId] ?? []) : [];
 
   return (
-    <div className="layout">
-      <aside>
-        <h1>🎾 courtlens</h1>
-        <button
-          className="upload"
-          disabled={uploading}
-          onClick={() => fileInput.current?.click()}
-        >
-          {uploading ? "Uploading…" : "Upload clip"}
+    <div className="shell">
+      <header className="topbar">
+        <button className="brand" onClick={goLibrary}>
+          <span className="brand-ball" />
+          <span className="brand-name">COURTLENS</span>
         </button>
-        <input
-          ref={fileInput}
-          type="file"
-          accept="video/*"
-          hidden
-          onChange={(e) => handleUpload(e.target.files)}
-        />
-        <ul className="clip-list">
-          {clips.map((c) => (
-            <ClipRow
-              key={c.id}
-              clip={c}
-              selected={c.id === selectedId}
-              onSelect={() => setSelectedId(c.id)}
-              onDelete={() => handleDelete(c.id)}
-            />
-          ))}
-        </ul>
-      </aside>
-      <main>
-        {selected ? (
-          <>
-            <h2>{selected.original_name}</h2>
-            <JobProgress jobs={jobs} />
-            {selected.warning && <div className="warning">⚠ {selected.warning}</div>}
-            {selected.status === "ready" && (
-              <>
-                <nav className="tabs">
-                  <button
-                    className={tab === "video" ? "tab active" : "tab"}
-                    onClick={() => setTab("video")}
-                  >
-                    Video
-                  </button>
-                  <button
-                    className={tab === "calibrate" ? "tab active" : "tab"}
-                    onClick={() => setTab("calibrate")}
-                  >
-                    Calibrate
-                  </button>
-                  <button
-                    className={tab === "analysis" ? "tab active" : "tab"}
-                    onClick={() => setTab("analysis")}
-                  >
-                    Analysis
-                  </button>
-                  <button
-                    className={tab === "score" ? "tab active" : "tab"}
-                    onClick={() => setTab("score")}
-                  >
-                    Score
-                  </button>
-                </nav>
-                {tab === "video" && (
-                  <>
-                    <video
-                      key={selected.id}
-                      src={api.videoUrl(selected.id)}
-                      controls
-                      className="player"
-                    />
-                    <p className="clip-details">
-                      {selected.width}×{selected.height} ·{" "}
-                      {selected.fps?.toFixed(2)} fps · {selected.frame_count}{" "}
-                      frames · {selected.has_audio ? "audio ✓" : "no audio"}
-                    </p>
-                  </>
-                )}
-                {tab === "calibrate" && (
-                  <CalibrationCanvas key={selected.id} clip={selected} />
-                )}
-                {tab === "analysis" && (
-                  <AnalysisView
-                    key={selected.id}
-                    clip={selected}
-                    jobs={jobs}
-                    onJobStarted={() => setPollNonce((v) => v + 1)}
-                  />
-                )}
-                {tab === "score" && <ScorePanel key={selected.id} clip={selected} />}
-              </>
-            )}
-          </>
+        <div className="topbar-sep" />
+        {!open ? (
+          <span className="topbar-context">Clip library</span>
         ) : (
-          <p className="empty">Upload a padel clip to get started.</p>
+          <div className="crumbs">
+            <a
+              href="#"
+              className="topbar-context"
+              onClick={(e) => {
+                e.preventDefault();
+                goLibrary();
+              }}
+            >
+              Library
+            </a>
+            <span className="slash">/</span>
+            <span className="current">{open.original_name}</span>
+            {(() => {
+              const chip = statusChip(open, openJobs);
+              return <span className={`chip ${chip.cls}`}>{chip.label}</span>;
+            })()}
+            {cal && <span className="chip accent">CALIBRATED ✓</span>}
+          </div>
         )}
-      </main>
+        <div className="spacer" />
+        <span className="topbar-tag num">padel · beta</span>
+      </header>
+
+      {!open ? (
+        <Library
+          clips={clips}
+          jobsByClip={jobsByClip}
+          uploading={uploading}
+          onOpen={(id) => {
+            setOpenId(id);
+            setTab("analysis");
+          }}
+          onDelete={handleDelete}
+          onAnalyze={handleAnalyze}
+          onUpload={handleUpload}
+        />
+      ) : (
+        <main className="clip-screen">
+          <div className="clip-nav">
+            <Seg
+              options={[
+                { value: "analysis" as const, label: "Analysis" },
+                { value: "calibrate" as const, label: "Calibration" },
+              ]}
+              value={tab}
+              onChange={setTab}
+            />
+            {open.warning && (
+              <span className="section-sub" style={{ color: "#ffd84d" }}>
+                ⚠ {open.warning}
+              </span>
+            )}
+            {!cal && tab === "analysis" && (
+              <span className="section-sub">
+                Not calibrated — <a href="#" onClick={(e) => { e.preventDefault(); setTab("calibrate"); }}>calibrate the court</a>{" "}
+                to unlock km/h speeds, the bounce map and stats.
+              </span>
+            )}
+          </div>
+          {tab === "analysis" ? (
+            <AnalysisView
+              key={open.id}
+              clip={open}
+              jobs={openJobs}
+              onJobStarted={bumpPoll}
+            />
+          ) : (
+            <CalibrationCanvas key={open.id} clip={open} />
+          )}
+        </main>
+      )}
     </div>
   );
 }

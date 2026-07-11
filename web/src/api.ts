@@ -184,10 +184,11 @@ export const api = {
     ),
   rerender: (id: string) =>
     fetch(`/api/clips/${id}/render`, { method: "POST" }).then((r) => json<Job>(r)),
-  getScore: (id: string, goldenPoint = true) =>
-    fetch(`/api/clips/${id}/score?golden_point=${goldenPoint}`).then((r) =>
-      json<ScoreData>(r),
-    ),
+  getScore: (id: string, goldenPoint = true, bestOf = 3) =>
+    fetch(
+      `/api/clips/${id}/score?golden_point=${goldenPoint}&best_of=${bestOf}`,
+    ).then((r) => json<ScoreData>(r)),
+  heatmapUrl: (id: string) => `/api/clips/${id}/heatmap`,
   updateRally: (rallyId: string, winner: "near" | "far" | null) =>
     fetch(`/api/rallies/${rallyId}`, {
       method: "PATCH",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   CalibrationData,
@@ -11,20 +11,387 @@ import {
   SpeedSummary,
   TrackData,
 } from "../api";
-import Minimap, { bounceStatus } from "./Minimap";
+import CourtCard from "./CourtCard";
+import ScoreRallies from "./ScoreRallies";
+import { confTier, FAR_COLOR, fmtTime, NEAR_COLOR, Seg, Toggle } from "./ui";
 
-const TYPE_LABEL: Record<string, string> = {
-  hit: "Hit",
-  floor_bounce: "Floor bounce",
-  wall_bounce: "Wall bounce",
-};
-const TYPE_COLOR: Record<string, string> = {
-  hit: "#4fc3ff",
-  floor_bounce: "#ffd23f",
-  wall_bounce: "#ff8c5a",
-};
+/* ---------------- shot table ---------------- */
 
-/** Analysis tab: run the pipeline, review FX render, edit events, see shots. */
+function ShotRow({
+  shot,
+  idx,
+  selected,
+  onPick,
+}: {
+  shot: ShotData;
+  idx: number;
+  selected: boolean;
+  onPick: () => void;
+}) {
+  const s = shot;
+  const tier = confTier(s.confidence);
+  const stroke = s.stroke && s.stroke !== "unknown" ? s.stroke : null;
+  const spin = s.spin && s.spin !== "unknown" ? s.spin : null;
+
+  let speedMain = "—";
+  let speedUnit = "";
+  let speedNote: string | null = null;
+  let speedFg = "#7c8172";
+  if (s.speed_kmh_3d != null) {
+    speedMain = String(Math.round(s.speed_kmh_3d));
+    speedUnit = "km/h";
+    speedFg = "#e9ebe2";
+  } else if (s.speed_kmh != null) {
+    speedMain = String(Math.round(s.speed_kmh));
+    speedUnit = "km/h";
+    speedNote = "2D estimate";
+  } else if (s.speed_px_s != null) {
+    speedMain = String(Math.round(s.speed_px_s));
+    speedUnit = "px/s";
+    speedNote = "pixel track";
+  }
+
+  return (
+    <div
+      className={selected ? "shot-grid shot-row selected" : "shot-grid shot-row"}
+      onClick={onPick}
+    >
+      <div className="idx num">{idx + 1}</div>
+      <div>{s.is_serve && <span className="serve-pill">SERVE</span>}</div>
+      <div className="cell-player">
+        <span
+          className="dot"
+          style={{ background: s.player === "far" ? FAR_COLOR : NEAR_COLOR }}
+        />
+        <span>{s.player ?? "—"}</span>
+      </div>
+      <div className="cell-stroke">
+        <span className={stroke ? "" : "na"}>{stroke ?? "—"}</span>
+        {stroke && s.stroke_confidence != null && (
+          <span className="pill">{confTier(s.stroke_confidence).label}</span>
+        )}
+      </div>
+      <div className="cell-speed">
+        <span className="main num" style={{ color: speedFg }}>
+          {speedMain}
+        </span>
+        {speedUnit && <span className="unit">{speedUnit}</span>}
+        {speedNote && <span className="note">{speedNote}</span>}
+      </div>
+      <div className="cell-spin">
+        <span className={spin ? "" : "na"} style={{ color: spin ? "#c9ccc0" : undefined }}>
+          {spin ?? "—"}
+        </span>
+        {spin && s.spin_confidence != null && (
+          <span className="pill">{confTier(s.spin_confidence).label}</span>
+        )}
+      </div>
+      <div className={s.net_clearance_m != null ? "cell-net num" : "cell-net na"}>
+        {s.net_clearance_m != null
+          ? `${Math.round(s.net_clearance_m * 100)} cm`
+          : "—"}
+      </div>
+      <div className="cell-conf">
+        <span className="dot" style={{ background: tier.dot }} />
+        <span>{tier.label}</span>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- match stats rail ---------------- */
+
+function speedOf(s: SpeedSummary | undefined) {
+  return {
+    max: s?.max_kmh_3d ?? s?.max_kmh,
+    avg: s?.avg_kmh_3d ?? s?.avg_kmh,
+  };
+}
+
+function MatchStats({
+  stats,
+  shots,
+  rallyCount,
+}: {
+  stats: ClipStats | null;
+  shots: ShotData[];
+  rallyCount: number | null;
+}) {
+  const all = speedOf(stats?.shots);
+  const cards: { label: string; value: string; unit: string; accent?: boolean }[] = [];
+  if (all.max != null)
+    cards.push({ label: "MAX SHOT SPEED", value: String(Math.round(all.max)), unit: "km/h", accent: true });
+  if (all.avg != null)
+    cards.push({ label: "AVG SHOT SPEED", value: String(Math.round(all.avg)), unit: "km/h" });
+  cards.push({
+    label: "SHOTS",
+    value: String(stats?.shots.count ?? shots.length),
+    unit: "",
+  });
+  cards.push({
+    label: "SERVES",
+    value: String(stats?.serves.count ?? shots.filter((s) => s.is_serve).length),
+    unit: "",
+  });
+  if (stats?.shots.avg_net_clearance_m != null)
+    cards.push({
+      label: "AVG NET CLEARANCE",
+      value: String(Math.round(stats.shots.avg_net_clearance_m * 100)),
+      unit: "cm",
+    });
+  if (rallyCount != null)
+    cards.push({ label: "RALLIES", value: String(rallyCount), unit: "" });
+
+  const near = speedOf(stats?.by_player.near);
+  const far = speedOf(stats?.by_player.far);
+  const rows: { label: string; near: number | null; far: number | null; fmt: (v: number) => string }[] = [
+    { label: "avg speed", near: near.avg ?? null, far: far.avg ?? null, fmt: (v: number) => String(Math.round(v)) },
+    { label: "max speed", near: near.max ?? null, far: far.max ?? null, fmt: (v: number) => String(Math.round(v)) },
+    {
+      label: "shots",
+      near: stats?.by_player.near?.count ?? null,
+      far: stats?.by_player.far?.count ?? null,
+      fmt: (v: number) => String(v),
+    },
+    {
+      label: "distance",
+      near: stats?.movement?.near?.distance_m ?? null,
+      far: stats?.movement?.far?.distance_m ?? null,
+      fmt: (v: number) => `${Math.round(v)} m`,
+    },
+  ].filter((r) => r.near != null || r.far != null);
+
+  return (
+    <section className="section section-pad" data-screen-label="Match stats">
+      <h2 className="section-title" style={{ marginBottom: 14 }}>
+        MATCH STATS
+      </h2>
+      <div className="stat-grid">
+        {cards.map((c) => (
+          <div className="stat-card" key={c.label}>
+            <div className="label">{c.label}</div>
+            <div className="value-row">
+              <span
+                className="value num"
+                style={{ color: c.accent ? "#d4f53a" : "#e9ebe2" }}
+              >
+                {c.value}
+              </span>
+              {c.unit && <span className="unit">{c.unit}</span>}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {rows.length > 0 && (
+        <div className="player-split">
+          <div className="head">PER PLAYER · NEAR VS FAR</div>
+          {rows.map((r) => {
+            const m = Math.max(r.near ?? 0, r.far ?? 0, 1e-6);
+            return (
+              <div className="split-row" key={r.label}>
+                <span className="label">{r.label}</span>
+                <div className="split-bar rtl">
+                  <div
+                    style={{
+                      width: `${((r.near ?? 0) / m) * 100}%`,
+                      background: NEAR_COLOR,
+                    }}
+                  />
+                </div>
+                <span className="val num">{r.near != null ? r.fmt(r.near) : "—"}</span>
+                <div className="split-bar">
+                  <div
+                    style={{
+                      width: `${((r.far ?? 0) / m) * 100}%`,
+                      background: FAR_COLOR,
+                    }}
+                  />
+                </div>
+                <span className="val num" style={{ textAlign: "right" }}>
+                  {r.far != null ? r.fmt(r.far) : "—"}
+                </span>
+              </div>
+            );
+          })}
+          <div className="split-legend">
+            <span className="legend">
+              <span className="dot" style={{ background: NEAR_COLOR }} />
+              near
+            </span>
+            <span className="legend">
+              far
+              <span className="dot" style={{ background: FAR_COLOR }} />
+            </span>
+          </div>
+        </div>
+      )}
+      {!stats && (
+        <div className="court-note" style={{ marginTop: 12 }}>
+          Calibrate the clip to unlock speeds, placement and movement stats.
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- event editor ---------------- */
+
+function EventEditor({
+  clipId,
+  events,
+  frame,
+  fps,
+  dirty,
+  onEdited,
+}: {
+  clipId: string;
+  events: EventData[];
+  frame: number;
+  fps: number;
+  dirty: boolean;
+  onEdited: (seekTo?: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const act = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await fn();
+      onEdited();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  return (
+    <section className="section" data-screen-label="Event editor">
+      <div className="editor-head" onClick={() => setOpen(!open)}>
+        <span className="chev">{open ? "▾" : "▸"}</span>
+        <h2 className="section-title">EVENT EDITOR</h2>
+        <span className="section-sub num">{events.length} detected · power-user</span>
+        <div className="spacer" />
+        {dirty && <span className="chip warn">edited — re-render to update video</span>}
+      </div>
+      {open && (
+        <div className="editor-body">
+          {error && <p className="error-text">{error}</p>}
+          <div className="editor-add-row">
+            <span className="section-sub num">Add at frame {frame}:</span>
+            <button
+              className="btn-event hit"
+              onClick={() => act(() => api.createEvent(clipId, frame, "hit"))}
+            >
+              + hit
+            </button>
+            <button
+              className="btn-event floor"
+              onClick={() => act(() => api.createEvent(clipId, frame, "floor_bounce"))}
+            >
+              + floor bounce
+            </button>
+            <button
+              className="btn-event wall"
+              onClick={() => act(() => api.createEvent(clipId, frame, "wall_bounce"))}
+            >
+              + wall bounce
+            </button>
+          </div>
+          <div className="editor-list">
+            {events.map((e) => {
+              const tier = confTier(e.source === "manual" ? null : e.confidence);
+              return (
+                <div className="editor-row" key={e.id}>
+                  <button className="f num" onClick={() => onEdited(e.frame)}>
+                    f {e.frame}
+                  </button>
+                  <select
+                    value={e.type}
+                    onChange={(ev) =>
+                      act(() => api.updateEvent(e.id, { type: ev.target.value }))
+                    }
+                  >
+                    <option value="hit">hit</option>
+                    <option value="floor_bounce">floor bounce</option>
+                    <option value="wall_bounce">wall bounce</option>
+                  </select>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span
+                      className="dot"
+                      style={{ width: 7, height: 7, background: tier.dot }}
+                    />
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "#7c8172" }}>
+                      {tier.label}
+                    </span>
+                  </span>
+                  <span>
+                    {e.source === "manual" ? (
+                      <span className="src-manual">MANUAL</span>
+                    ) : (
+                      <span className="src-auto">auto</span>
+                    )}
+                  </span>
+                  <span className="time num">{fmtTime(e.frame, fps)}</span>
+                  <button
+                    className="del"
+                    title="Delete event"
+                    onClick={() => act(() => api.deleteEvent(e.id))}
+                  >
+                    ✕
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- quality note ---------------- */
+
+function QualityNote({
+  cal,
+  shots,
+}: {
+  cal: CalibrationData | null;
+  shots: ShotData[];
+}) {
+  if (shots.length === 0) return null;
+  let text: string;
+  if (!cal) {
+    text =
+      "Clip isn't calibrated — speeds are pixel-track only. Calibrate to unlock km/h, the bounce map and placement stats.";
+  } else {
+    const n = shots.length;
+    const fell2d = shots.filter(
+      (s) => s.speed_kmh_3d == null && s.speed_kmh != null,
+    ).length;
+    const noSpeed = shots.filter(
+      (s) => s.speed_kmh_3d == null && s.speed_kmh == null,
+    ).length;
+    const noSpin = shots.filter((s) => !s.spin || s.spin === "unknown").length;
+    const parts = [`Clip is calibrated, so speeds are true km/h.`];
+    const caveats: string[] = [];
+    if (fell2d) caveats.push(`${fell2d} of ${n} shots fell back to 2D speed`);
+    if (noSpeed) caveats.push(`${noSpeed} have no reliable speed`);
+    if (noSpin) caveats.push(`${noSpin} spins couldn't be classified`);
+    if (caveats.length)
+      parts.push(`${caveats.join(", ")} — shown as em-dashes, never guessed.`);
+    text = parts.join(" ");
+  }
+  return (
+    <div className="quality-note">
+      <span className="diamond">◆</span>
+      <div className="text">{text}</div>
+    </div>
+  );
+}
+
+/* ---------------- main view ---------------- */
+
 export default function AnalysisView({
   clip,
   jobs,
@@ -40,18 +407,29 @@ export default function AnalysisView({
   const [stats, setStats] = useState<ClipStats | null>(null);
   const [spec, setSpec] = useState<CourtSpec | null>(null);
   const [cal, setCal] = useState<CalibrationData | null>(null);
-  const [showCoverage, setShowCoverage] = useState(false);
-  const [frameIdx, setFrameIdx] = useState(0);
+  const [rallyCount, setRallyCount] = useState<number | null>(null);
+  const [fxOk, setFxOk] = useState(false);
+  const [videoTab, setVideoTab] = useState<"rendered" | "original">("rendered");
+  const [frame, setFrame] = useState(0);
+  const [debug, setDebug] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
-  const fxDone = jobs.some((j) => j.stage === "render_fx" && j.status === "done");
+  const running = jobs.find((j) => j.status === "running") ?? null;
+  const fps = track?.fps ?? clip.fps ?? 30;
+  const total = clip.frame_count ?? track?.points.length ?? 1;
 
   const reload = useCallback(() => {
     api.getTrack(clip.id).then(setTrack);
     api.listEvents(clip.id).then(setEvents);
     api.listShots(clip.id).then(setShots);
     api.getStats(clip.id).then(setStats).catch(() => setStats(null));
+    api
+      .getScore(clip.id)
+      .then((s) => setRallyCount(s.rallies.length))
+      .catch(() => setRallyCount(null));
   }, [clip.id]);
 
   useEffect(() => {
@@ -60,333 +438,335 @@ export default function AnalysisView({
       api.courtSpec(c?.sport ?? "padel").then(setSpec);
     });
   }, [clip.id]);
+
   useEffect(() => {
     if (!busy) reload();
   }, [busy, reload]);
 
-  const act = async (fn: () => Promise<unknown>, refreshJobs = false) => {
+  useEffect(() => {
+    // FastAPI @router.get routes don't answer HEAD (404), so probe with a
+    // 1-byte ranged GET and abort as soon as the status is known.
+    let alive = true;
+    const ctrl = new AbortController();
+    fetch(api.fxVideoUrl(clip.id), {
+      headers: { Range: "bytes=0-0" },
+      signal: ctrl.signal,
+    })
+      .then((r) => {
+        if (alive) setFxOk(r.ok);
+        ctrl.abort();
+      })
+      .catch(() => alive && setFxOk(false));
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [clip.id, busy]);
+
+  const seek = useCallback(
+    (f: number) => {
+      const cf = Math.max(0, Math.min(f, total - 1));
+      setFrame(cf);
+      const v = videoRef.current;
+      if (v) v.currentTime = cf / fps + 1e-4;
+    },
+    [fps, total],
+  );
+
+  const act = async (fn: () => Promise<unknown>) => {
     setError(null);
     try {
       await fn();
-      if (refreshJobs) onJobStarted();
-      else reload();
+      onJobStarted();
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const bounces = useMemo(
-    () => events.filter((e) => e.type === "floor_bounce" && e.court_x != null),
-    [events],
+  const selShot = useMemo(
+    () => shots.findIndex((s) => Math.abs(s.hit_frame - frame) <= 2),
+    [shots, frame],
   );
 
+  const raw = track?.raw_detections[frame] ?? null;
+  const smooth = track?.points[frame] ?? null;
+  const tail = useMemo(() => {
+    if (!track) return [];
+    const pts: [number, number][] = [];
+    for (let f = Math.max(0, frame - 12); f <= frame; f++) {
+      const p = track.points[f];
+      if (p) pts.push(p);
+    }
+    return pts;
+  }, [track, frame]);
+
   return (
-    <div>
-      {!busy && (
-        <div className="calib-actions" style={{ marginBottom: 12 }}>
-          <button className="primary" onClick={() => act(() => api.analyze(clip.id), true)}>
-            {track ? "Re-run analysis" : "Analyze (ball tracking)"}
-          </button>
-          {track && (
-            <button onClick={() => act(() => api.rerender(clip.id), true)}>
-              Re-render effects
-            </button>
-          )}
-        </div>
-      )}
-      {error && <p className="calib-error">{error}</p>}
-
-      {fxDone && (
-        <>
-          <video src={api.fxVideoUrl(clip.id)} controls className="player" />
-          <p>
-            <a className="linkish" href={api.fxVideoUrl(clip.id)} download={`${clip.original_name.replace(/\.[^.]+$/, "")}_fx.mp4`}>
-              ⬇ Download annotated video
-            </a>
-          </p>
-        </>
-      )}
-
-      {stats && <StatsCards stats={stats} />}
-
-      {shots.length > 0 && (
-        <>
-          <h3>Shots</h3>
-          <table className="shots-table">
-            <thead>
-              <tr>
-                <th>#</th><th>Frame</th><th>Player</th><th>Stroke</th>
-                <th>Speed</th><th>Speed (3D fit)</th><th>Spin</th>
-                <th>Net clear</th><th>Confidence</th>
-              </tr>
-            </thead>
-            <tbody>
-              {shots.map((s, i) => (
-                <tr key={s.id} onClick={() => setFrameIdx(s.hit_frame)}>
-                  <td>{i + 1}{s.is_serve ? " 🎾" : ""}</td>
-                  <td>{s.hit_frame}</td>
-                  <td>{s.player ?? "–"}</td>
-                  <td>
-                    {s.stroke && s.stroke !== "unknown"
-                      ? `${s.stroke}${s.stroke_confidence != null ? ` (${Math.round(s.stroke_confidence * 100)}%)` : ""}`
-                      : "–"}
-                  </td>
-                  <td>
-                    {s.speed_kmh != null
-                      ? `${s.speed_kmh.toFixed(0)} km/h`
-                      : s.speed_px_s != null
-                        ? `${s.speed_px_s.toFixed(0)} px/s`
-                        : "–"}
-                  </td>
-                  <td>{s.speed_kmh_3d != null ? `${s.speed_kmh_3d.toFixed(0)} km/h` : "–"}</td>
-                  <td>
-                    {s.spin && s.spin !== "unknown"
-                      ? `${s.spin}${s.spin_confidence != null ? ` (${Math.round(s.spin_confidence * 100)}%)` : ""}`
-                      : "–"}
-                  </td>
-                  <td>{s.net_clearance_m != null ? `${(s.net_clearance_m * 100).toFixed(0)} cm` : "–"}</td>
-                  <td>{(s.confidence * 100).toFixed(0)}%</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="clip-details">🎾 = serve (first hit of a rally)</p>
-        </>
-      )}
-
-      {track && (
-        <div className="analysis-grid">
-          <div>
-            <h3>Track & events</h3>
-            <Scrubber
-              clip={clip}
-              track={track}
-              events={events}
-              frameIdx={frameIdx}
-              setFrameIdx={setFrameIdx}
-            />
-            <div className="event-add">
-              add event at frame {frameIdx}:{" "}
-              {Object.entries(TYPE_LABEL).map(([t, label]) => (
-                <button key={t} onClick={() => act(() => api.createEvent(clip.id, frameIdx, t))}>
-                  + {label}
-                </button>
-              ))}
-            </div>
-            <ul className="event-list">
-              {events.map((ev) => (
-                <li key={ev.id} className={ev.frame === frameIdx ? "current" : ""}>
-                  <span
-                    className="event-dot"
-                    style={{ background: TYPE_COLOR[ev.type] }}
+    <div className="analysis-grid" data-screen-label="Analysis">
+      <div className="left-col">
+        {/* ============ VIDEO ZONE ============ */}
+        <section className="section video-zone" data-screen-label="Video zone">
+          <div className="video-frame">
+            {debug && track && clip.width && clip.height ? (
+              <>
+                <svg
+                  viewBox={`0 0 ${clip.width} ${clip.height}`}
+                  className="debug-svg"
+                >
+                  <image
+                    href={api.frameUrl(clip.id, frame / fps)}
+                    width={clip.width}
+                    height={clip.height}
                   />
-                  <button className="linkish" onClick={() => setFrameIdx(ev.frame)}>
-                    f{ev.frame}
-                  </button>
-                  <select
-                    value={ev.type}
-                    onChange={(e) => act(() => api.updateEvent(ev.id, { type: e.target.value }))}
-                  >
-                    {Object.entries(TYPE_LABEL).map(([t, label]) => (
-                      <option key={t} value={t}>{label}</option>
-                    ))}
-                  </select>
-                  <span className="clip-details">
-                    {(ev.confidence * 100).toFixed(0)}%
-                    {ev.source === "manual" ? " ✎" : ""}
-                  </span>
-                  <button className="delete" onClick={() => act(() => api.deleteEvent(ev.id))}>
-                    ✕
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-          <div>
-            <h3>Bounce map</h3>
-            {spec && (
-              <div className="bounce-map">
-                <Minimap spec={spec}>
-                  {showCoverage && cal?.visible_court && cal.visible_court.length >= 3 && (
-                    <path
-                      className="blind-zone"
-                      fillRule="evenodd"
-                      d={`M-1,-1 H${spec.width + 1} V${spec.length + 1} H-1 Z M${cal.visible_court
-                        .map(([x, y]) => `${x},${y}`)
-                        .join(" L")} Z`}
+                  {tail.length > 1 && (
+                    <polyline
+                      points={tail.map(([x, y]) => `${x},${y}`).join(" ")}
+                      className="debug-tail"
                     />
                   )}
-                  {bounces.map((b) => {
-                    const status = bounceStatus(spec, b.court_x!, b.court_y!);
-                    return (
-                      <circle
-                        key={b.id}
-                        cx={b.court_x!}
-                        cy={b.court_y!}
-                        r={status === "out" ? 0.32 : 0.25}
-                        className={`bounce-dot bounce-${status}`}
-                        opacity={b.frame === frameIdx ? 1 : 0.75}
-                      >
-                        <title>{`f${b.frame} — ${status.toUpperCase()}`}</title>
-                      </circle>
-                    );
-                  })}
-                </Minimap>
-                {spec.sport === "tennis" && bounces.length > 0 && (
-                  <p className="clip-details minimap-legend">
-                    <span className="dot in" /> in&nbsp;&nbsp;
-                    <span className="dot alley" /> alley (out in singles)&nbsp;&nbsp;
-                    <span className="dot out" /> out
-                  </p>
+                  {raw && <circle cx={raw[0]} cy={raw[1]} r={10} className="debug-raw" />}
+                  {smooth && (
+                    <circle cx={smooth[0]} cy={smooth[1]} r={6} className="debug-smooth" />
+                  )}
+                </svg>
+                <div className="debug-legend">
+                  <span>
+                    <span className="dot" style={{ background: "#d4f53a" }} />
+                    smoothed
+                  </span>
+                  <span>
+                    <span
+                      className="dot"
+                      style={{ background: "transparent", border: "1.5px solid rgba(255,255,255,.55)" }}
+                    />
+                    raw{raw ? ` · conf ${raw[2].toFixed(2)}` : " · no detection"}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <video
+                  key={`${clip.id}-${videoTab === "rendered" && fxOk}`}
+                  ref={videoRef}
+                  src={
+                    videoTab === "rendered" && fxOk
+                      ? api.fxVideoUrl(clip.id)
+                      : api.videoUrl(clip.id)
+                  }
+                  controls
+                  onLoadedMetadata={(e) => {
+                    // keep the playhead when switching original <-> rendered
+                    e.currentTarget.currentTime = frame / fps + 1e-4;
+                  }}
+                  onTimeUpdate={(e) =>
+                    setFrame(
+                      Math.min(
+                        total - 1,
+                        Math.round(e.currentTarget.currentTime * fps),
+                      ),
+                    )
+                  }
+                />
+                {videoTab === "rendered" && !fxOk && track && !busy && (
+                  <div className="video-note">
+                    effects not rendered yet — showing original
+                  </div>
                 )}
-                {cal?.visible_court && (
-                  <label className="clip-details dev-toggle">
-                    <input
-                      type="checkbox"
-                      checked={showCoverage}
-                      onChange={(e) => setShowCoverage(e.target.checked)}
-                    />{" "}
-                    camera coverage (dev)
-                  </label>
-                )}
-              </div>
+              </>
             )}
-            {bounces.length === 0 && (
-              <p className="clip-details">
-                No located bounces yet — calibrate the clip to map bounces.
-              </p>
-            )}
+            <div className="video-timecode num">
+              {fmtTime(frame, fps)} / {fmtTime(total, fps)}
+            </div>
           </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
-function card(title: string, s: SpeedSummary | undefined, extra?: string) {
-  if (!s || s.count === 0) return null;
-  return (
-    <div className="stat-card" key={title}>
-      <div className="stat-title">{title}</div>
-      <div className="stat-big">
-        {s.max_kmh_3d ?? s.max_kmh ?? "–"}
-        <span className="stat-unit"> km/h max</span>
-      </div>
-      <div className="clip-details">
-        {s.count} shots{s.avg_kmh_3d ?? s.avg_kmh ? ` · avg ${s.avg_kmh_3d ?? s.avg_kmh} km/h` : ""}
-        {s.avg_net_clearance_m != null
-          ? ` · net +${(s.avg_net_clearance_m * 100).toFixed(0)} cm`
-          : ""}
-        {extra ? ` · ${extra}` : ""}
-      </div>
-    </div>
-  );
-}
-
-function StatsCards({ stats }: { stats: ClipStats }) {
-  const zones = Object.entries(stats.bounce_zones).sort((a, b) => b[1] - a[1]);
-  const calls = stats.line_calls;
-  return (
-    <div className="stats-row">
-      {card("All shots", stats.shots)}
-      {card("Serves", stats.serves)}
-      {card("Near player", stats.by_player.near)}
-      {card("Far player", stats.by_player.far)}
-      {stats.movement && (
-        <div className="stat-card">
-          <div className="stat-title">Movement</div>
-          <div className="stat-big">
-            {stats.movement.near?.distance_m ?? 0}
-            <span className="stat-unit"> m near</span>
-          </div>
-          <div className="clip-details">
-            far {stats.movement.far?.distance_m ?? 0} m
-          </div>
-        </div>
-      )}
-      {(zones.length > 0 || calls) && (
-        <div className="stat-card">
-          <div className="stat-title">Placement</div>
-          <div className="clip-details">
-            {zones.slice(0, 3).map(([z, n]) => (
-              <div key={z}>{z}: {n}</div>
-            ))}
-            {calls && (
-              <div>
-                in {calls.in} · alley {calls.alley} · out {calls.out}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Scrubber({
-  clip,
-  track,
-  events,
-  frameIdx,
-  setFrameIdx,
-}: {
-  clip: Clip;
-  track: TrackData;
-  events: EventData[];
-  frameIdx: number;
-  setFrameIdx: (v: number) => void;
-}) {
-  const n = track.points.length;
-  const t = frameIdx / track.fps;
-  const raw = track.raw_detections[frameIdx];
-  const smooth = track.points[frameIdx];
-  const tail = [];
-  for (let f = Math.max(0, frameIdx - 12); f <= frameIdx; f++) {
-    const p = track.points[f];
-    if (p) tail.push(p);
-  }
-  return (
-    <div className="debug-scrub">
-      <div className="scrub-wrap">
-        <input
-          type="range"
-          min={0}
-          max={n - 1}
-          value={frameIdx}
-          onChange={(e) => setFrameIdx(Number(e.target.value))}
-        />
-        <div className="event-ticks">
-          {events.map((ev) => (
-            <span
-              key={ev.id}
-              className="tick"
-              style={{
-                left: `${(100 * ev.frame) / Math.max(n - 1, 1)}%`,
-                background: TYPE_COLOR[ev.type],
-              }}
-              title={`${TYPE_LABEL[ev.type]} @ f${ev.frame}`}
-              onClick={() => setFrameIdx(ev.frame)}
+          {/* control bar */}
+          <div className="control-bar">
+            <Seg
+              options={[
+                {
+                  value: "rendered" as const,
+                  label: "Rendered",
+                  disabled: !fxOk,
+                  title: fxOk ? undefined : "no effects render yet",
+                },
+                { value: "original" as const, label: "Original" },
+              ]}
+              value={videoTab === "rendered" && fxOk ? "rendered" : "original"}
+              onChange={setVideoTab}
             />
-          ))}
-        </div>
-      </div>
-      <span className="clip-details">
-        frame {frameIdx} / {n - 1} ({t.toFixed(2)}s){" "}
-        {raw ? `· raw conf ${raw[2].toFixed(2)}` : "· no detection"}
-      </span>
-      <svg viewBox={`0 0 ${clip.width} ${clip.height}`} className="debug-frame">
-        <image href={api.frameUrl(clip.id, t)} width={clip.width!} height={clip.height!} />
-        {tail.length > 1 && (
-          <polyline
-            points={tail.map(([x, y]) => `${x},${y}`).join(" ")}
-            className="debug-tail"
+            <span className="frame-label num">
+              frame {frame} / {total - 1}
+            </span>
+            <div className="spacer" />
+            {busy ? (
+              <span className="section-sub num">
+                analyzing — {running ? `${running.stage} ${Math.round(running.progress * 100)}%` : "queued"}
+              </span>
+            ) : (
+              <>
+                {track && (
+                  <Toggle
+                    on={debug}
+                    onToggle={() => setDebug(!debug)}
+                    label="Debug detections"
+                  />
+                )}
+                <button
+                  className="btn-ghost"
+                  onClick={() => act(() => api.analyze(clip.id))}
+                >
+                  {track ? "↻ Re-run analysis" : "Analyze clip"}
+                </button>
+                {track && (
+                  <button
+                    className="btn-ghost"
+                    onClick={() => {
+                      setDirty(false);
+                      act(() => api.rerender(clip.id));
+                    }}
+                  >
+                    ✦ Re-render effects
+                  </button>
+                )}
+                {fxOk && (
+                  <a
+                    className="btn-accent"
+                    href={api.fxVideoUrl(clip.id)}
+                    download={`${clip.original_name.replace(/\.[^.]+$/, "")}_fx.mp4`}
+                  >
+                    ↓ DOWNLOAD MP4
+                  </a>
+                )}
+              </>
+            )}
+          </div>
+          {error && (
+            <p className="error-text" style={{ padding: "0 16px 12px", margin: 0 }}>
+              {error}
+            </p>
+          )}
+
+          {/* scrubber */}
+          {track && (
+            <div className="scrub-outer">
+              <div
+                className="scrub-bar"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  seek(Math.round(((e.clientX - r.left) / r.width) * (total - 1)));
+                }}
+              >
+                {events.map((ev) => (
+                  <span
+                    key={ev.id}
+                    className={`scrub-tick ${ev.type}`}
+                    style={{ left: `${(100 * ev.frame) / Math.max(total - 1, 1)}%` }}
+                    title={`${ev.type.replace("_", " ")} @ f${ev.frame}`}
+                  />
+                ))}
+                <div
+                  className="scrub-playhead"
+                  style={{ left: `${(100 * frame) / Math.max(total - 1, 1)}%` }}
+                />
+              </div>
+              <div className="scrub-legend-row">
+                <span className="legend">
+                  <span className="sq" style={{ background: "#5aa9ff" }} />
+                  hit
+                </span>
+                <span className="legend">
+                  <span className="sq" style={{ background: "#ffd84d" }} />
+                  floor bounce
+                </span>
+                <span className="legend">
+                  <span className="sq" style={{ background: "#ff9838" }} />
+                  wall bounce
+                </span>
+                <div className="spacer" />
+                <span className="legend num">0:00 – {fmtTime(total, fps)}</span>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* ============ SCORE & RALLIES ============ */}
+        <ScoreRallies clipId={clip.id} fps={fps} onSeek={seek} />
+
+        {/* ============ SHOT TABLE ============ */}
+        <section className="section" data-screen-label="Shot table">
+          <div style={{ display: "flex", alignItems: "baseline", gap: 12, padding: "18px 20px 12px" }}>
+            <h2 className="section-title">SHOTS</h2>
+            <span className="section-sub num">
+              {shots.length} hit{shots.length === 1 ? "" : "s"} · click a row to seek
+            </span>
+          </div>
+          {shots.length === 0 ? (
+            <div className="panel-empty">No shots yet — run analysis first.</div>
+          ) : (
+            <div className="shot-table-wrap">
+              <div className="shot-table">
+                <div className="shot-grid shot-head">
+                  <div className="col-head">#</div>
+                  <div className="col-head">SERVE</div>
+                  <div className="col-head">PLAYER</div>
+                  <div className="col-head">STROKE</div>
+                  <div className="col-head" style={{ textAlign: "right" }}>
+                    SPEED
+                  </div>
+                  <div className="col-head">SPIN</div>
+                  <div className="col-head" style={{ textAlign: "right" }}>
+                    NET CLEAR
+                  </div>
+                  <div className="col-head">CONF</div>
+                </div>
+                <div className="shot-rows">
+                  {shots.map((s, i) => (
+                    <ShotRow
+                      key={s.id}
+                      shot={s}
+                      idx={i}
+                      selected={i === selShot}
+                      onPick={() => seek(s.hit_frame)}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* ============ EVENT EDITOR ============ */}
+        {track && (
+          <EventEditor
+            clipId={clip.id}
+            events={events}
+            frame={frame}
+            fps={fps}
+            dirty={dirty}
+            onEdited={(seekTo) => {
+              if (seekTo != null) {
+                seek(seekTo);
+              } else {
+                setDirty(true);
+                reload();
+              }
+            }}
           />
         )}
-        {raw && <circle cx={raw[0]} cy={raw[1]} r={10} className="debug-raw" />}
-        {smooth && (
-          <circle cx={smooth[0]} cy={smooth[1]} r={6} className="debug-smooth" />
-        )}
-      </svg>
+      </div>
+
+      {/* ============ RIGHT RAIL ============ */}
+      <div className="rail" data-screen-label="Insight rail">
+        <MatchStats stats={stats} shots={shots} rallyCount={rallyCount} />
+        <CourtCard
+          clipId={clip.id}
+          spec={spec}
+          cal={cal}
+          events={events}
+          stats={stats}
+          currentFrame={frame}
+        />
+        <QualityNote cal={cal} shots={shots} />
+      </div>
     </div>
   );
 }

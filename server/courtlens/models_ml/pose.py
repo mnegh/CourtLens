@@ -33,12 +33,20 @@ class PoseEstimator:
         from transformers import AutoProcessor, VitPoseForPoseEstimation
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.processor = AutoProcessor.from_pretrained(MODEL_ID)
-        self.model = (
-            VitPoseForPoseEstimation.from_pretrained(MODEL_ID)
-            .eval()
-            .to(self.device)
-        )
+        # Cache-first: once the model is downloaded, never ping the HF Hub
+        # again (no anonymous etag checks, works fully offline). Only a
+        # cache miss — first run on a machine — goes to the network.
+        try:
+            self.processor = AutoProcessor.from_pretrained(
+                MODEL_ID, local_files_only=True
+            )
+            model = VitPoseForPoseEstimation.from_pretrained(
+                MODEL_ID, local_files_only=True
+            )
+        except OSError:
+            self.processor = AutoProcessor.from_pretrained(MODEL_ID)
+            model = VitPoseForPoseEstimation.from_pretrained(MODEL_ID)
+        self.model = model.eval().to(self.device)
 
     @torch.no_grad()
     def estimate(self, frames_bgr: list[np.ndarray]) -> list[np.ndarray | None]:
