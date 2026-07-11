@@ -12,6 +12,7 @@ from courtlens.db.models import Event, Rally, Shot
 from courtlens.court.spec import get_spec
 from courtlens.effects.impact import ImpactDrawer
 from courtlens.effects.minimap_pip import MinimapPip
+from courtlens.effects.pose_overlay import PoseOverlay
 from courtlens.effects.renderer import render_video
 from courtlens.effects.scoreboard import ScoreboardDrawer
 from courtlens.effects.trail import TrailDrawer
@@ -69,6 +70,13 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     trail = TrailDrawer(points, track["segments"], track["width"])
     impact = ImpactDrawer(ev_dicts, shot_dicts, track["width"])
+    pose = None
+    players_file = cdir / "players.json"
+    if players_file.exists():
+        players = json.loads(players_file.read_text())
+        if any(p.get("kps") for v in players["frames"].values() for p in v):
+            pose = PoseOverlay(players, get_spec(sport).length / 2,
+                               track["width"])
     timeline = score_timeline([r.winner for r in rallies])
     scoreboard = ScoreboardDrawer(
         [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
@@ -86,6 +94,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     )
 
     def draw(frame: np.ndarray, idx: int) -> np.ndarray:
+        if pose is not None:
+            frame = pose(frame, idx)
         return scoreboard(minimap(impact(trail(frame, idx), idx), idx), idx)
 
     render_video(cdir / "video.mp4", cdir / "render_fx.mp4", draw, on_progress)

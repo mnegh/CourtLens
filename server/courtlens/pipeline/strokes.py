@@ -3,9 +3,11 @@
 For each hit with an attributed player, crop that player's box (from the
 detect_players artifact, nearest sampled frame) at the hit frame ±1, run
 KeypointRCNN on the crops, extract normalized pose features, and classify
-with the THETIS-trained LightGBM (forehand / backhand / volley / serve).
-Serve shots detected by rally position keep their kinematic is_serve flag;
-the pose classifier's own "serve" prediction is corroborating.
+with the LightGBM trained on THETIS + the Roboflow tennis-pose dataset
+(forehand / backhand / volley / serve / ready_position). ready_position is
+a rejection class — it means the crop shows no stroke, and maps to
+stroke=unknown. Serve shots detected by rally position keep their kinematic
+is_serve flag; the pose classifier's own "serve" prediction is corroborating.
 """
 
 import json
@@ -58,7 +60,28 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     track = json.loads((cdir / "track.json").read_text())
     points = track["points"]
 
-    cap = cv2.VideoCapture(str(cdir / "video.mp4"))
+    # one sequential decode pass gathering hit_frame±1 for every shot
+    # (CAP_PROP_POS_FRAMES seeking is frame-inaccurate on H.264)
+    wanted: set[int] = set()
+    for shot in shots:
+        wanted.update(
+            f for f in (shot.hit_frame - 1, shot.hit_frame, shot.hit_frame + 1)
+            if f >= 0
+        )
+    hit_frames: dict[int, np.ndarray] = {}
+    if wanted:
+        cap = cv2.VideoCapture(str(cdir / "video.mp4"))
+        last = max(wanted)
+        idx = 0
+        while idx <= last:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx in wanted:
+                hit_frames[idx] = frame
+            idx += 1
+        cap.release()
+
     pose = PoseEstimator()
     updated = 0
     for i, shot in enumerate(shots):
@@ -84,9 +107,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
         crops = []
         for f in (shot.hit_frame - 1, shot.hit_frame, shot.hit_frame + 1):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(f, 0))
-            ok, frame = cap.read()
-            if ok:
+            frame = hit_frames.get(max(f, 0))
+            if frame is not None:
                 c = _crop(frame, box)
                 if c is not None:
                     crops.append(c)
@@ -99,14 +121,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             continue
         probs = booster.predict(np.array(feats)).mean(axis=0)
         best = int(np.argmax(probs))
-        if probs[best] >= MIN_PROB:
-            shot.stroke = STROKE_CLASSES[best]
+        label = STROKE_CLASSES[best]
+        if probs[best] >= MIN_PROB and label != "ready_position":
+            shot.stroke = label
             shot.stroke_confidence = round(float(probs[best]), 3)
             updated += 1
         else:
+            # ready_position = the crop shows no stroke (wrong player or
+            # between shots) -> honest unknown rather than a guess
             shot.stroke = "unknown"
         on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
-    cap.release()
 
     with session() as s:
         for shot in shots:

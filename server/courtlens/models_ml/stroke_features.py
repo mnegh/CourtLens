@@ -8,7 +8,7 @@ crops from court footage.
 
 import numpy as np
 
-STROKE_CLASSES = ("forehand", "backhand", "volley", "serve")
+STROKE_CLASSES = ("forehand", "backhand", "volley", "serve", "ready_position")
 
 # THETIS action-folder -> class group
 THETIS_GROUPS = {

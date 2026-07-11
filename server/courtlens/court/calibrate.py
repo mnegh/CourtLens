@@ -336,6 +336,11 @@ class CourtMapper:
             )
             self.rvec = np.asarray(result["rvec"], dtype=np.float64)
             self.tvec = np.asarray(result["tvec"], dtype=np.float64)
+        # Homography denominator sign for a known on-court point (1m inside
+        # the origin corner). Pixels beyond the horizon flip this sign and
+        # would otherwise project back to finite on-court coordinates.
+        ref = np.linalg.inv(self.h_ci) @ np.array([1.0, 1.0, 1.0])
+        self._ground_sign = 1.0 if ref[2] > 0 else -1.0
 
     def undistort(self, points_px: np.ndarray) -> np.ndarray:
         pts = points_px.astype(np.float64).reshape(-1, 1, 2)
@@ -347,3 +352,26 @@ class CourtMapper:
         """Nx2 raw image pixels -> court-plane meters (ground assumption)."""
         und = self.undistort(points_px).reshape(-1, 1, 2)
         return cv2.perspectiveTransform(und, self.h_ci).reshape(-1, 2)
+
+    def expected_pixel_height(self, court_xy, height_m: float = 1.7
+                              ) -> float | None:
+        """Pixel height of a standing person at a court position, or None
+        when the calibration has no camera pose. Lets callers reject
+        detections whose apparent size contradicts their claimed position
+        (seated/occluded spectators whose box bottom projects on-court)."""
+        if self.k is None:
+            return None
+        x, y = float(court_xy[0]), float(court_xy[1])
+        pts = np.array([[x, y, 0.0], [x, y, height_m]])
+        proj, _ = cv2.projectPoints(pts, self.rvec, self.tvec, self.k,
+                                    self.dist)
+        proj = proj.reshape(-1, 2)
+        return float(abs(proj[0, 1] - proj[1, 1]))
+
+    def on_ground(self, points_px: np.ndarray) -> np.ndarray:
+        """N bool: pixel lies on the ground plane's visible side. False for
+        beyond-horizon pixels (elevated spectators, stands, sky), whose
+        to_court() result is a sign-flipped mirage inside the court."""
+        und = self.undistort(points_px)
+        w = und @ self.h_ci[2, :2] + self.h_ci[2, 2]
+        return (np.sign(w) == self._ground_sign)
