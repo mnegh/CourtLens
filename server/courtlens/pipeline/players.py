@@ -35,6 +35,13 @@ BATCH = 8
 COURT_MARGINS = {"padel": (2.0, 0.5), "tennis": (3.0, 4.0)}
 DEFAULT_MARGIN = (2.5, 2.5)
 MAX_STEP_M = 2.5  # per-sample matching gate for distance accumulation
+# phantom filter: spectators at the glass and detector flicker survive the
+# geometric gates, but they don't behave like players over time — real
+# players persist for many samples AND keep moving
+MAX_GAP_SAMPLES = 15  # ~1.5 s at stride 3 / 30 fps before a track retires
+MIN_TRACK_SECONDS = 1.5  # shorter tracks are flicker
+MIN_TRACK_SPREAD_M = 0.30  # RMS wander; standing spectators sway less
+MAX_SIDE_PLAYERS = 2  # padel doubles and tennis singles alike
 POSE_CROP_MARGIN = 0.35  # fraction of box size added around the player crop
 # a lunging player compresses to ~0.6-0.75 of standing height; seated or
 # glass-occluded spectators measure ~0.45 (see PROGRESS 2026-07-11)
@@ -73,6 +80,86 @@ def _pose_crop(frame: np.ndarray, box: list) -> tuple | None:
     if x2 - x1 < 20 or y2 - y1 < 20:
         return None
     return frame[y1:y2, x1:x2], (x1, y1)
+
+
+def _build_tracks(frames: dict) -> list[dict]:
+    """Greedy nearest-neighbour linking of detections across samples.
+
+    Returns tracks as {"obs": [(frame, det_index, (x, y)), ...]}; every
+    detection lands in exactly one track (unmatched ones start their own).
+    """
+    tracks: list[dict] = []  # obs + ("last": (frame, (x, y)))
+    for f, persons in sorted(frames.items()):
+        cands = []
+        for ti, t in enumerate(tracks):
+            lf, (lx, ly) = t["last"]
+            gap = f - lf
+            if gap > MAX_GAP_SAMPLES * STRIDE:
+                continue  # retired
+            gate = min(MAX_STEP_M * max(1.0, gap / STRIDE), 4.0)
+            for pi, p in enumerate(persons):
+                x, y = p["feet_court"]
+                d = float(np.hypot(x - lx, y - ly))
+                if d <= gate:
+                    cands.append((d, ti, pi))
+        cands.sort()
+        used_t: set[int] = set()
+        used_p: set[int] = set()
+        for d, ti, pi in cands:
+            if ti in used_t or pi in used_p:
+                continue
+            used_t.add(ti)
+            used_p.add(pi)
+            x, y = frames[f][pi]["feet_court"]
+            tracks[ti]["obs"].append((f, pi, (x, y)))
+            tracks[ti]["last"] = (f, (x, y))
+        for pi, p in enumerate(persons):
+            if pi not in used_p:
+                x, y = p["feet_court"]
+                tracks.append({"obs": [(f, pi, (x, y))], "last": (f, (x, y))})
+    return tracks
+
+
+def _filter_phantoms(
+    frames: dict, net_y: float, fps: float, stride: int
+) -> dict:
+    """Keep only detections belonging to player-like tracks.
+
+    A track is player-like when it persists >= MIN_TRACK_SECONDS and wanders
+    >= MIN_TRACK_SPREAD_M RMS from its mean. Frames are then capped at
+    MAX_SIDE_PLAYERS per court half, preferring the longest tracks (real
+    players fragment into long tracks; leaked spectators rarely outrank them).
+    """
+    tracks = _build_tracks(frames)
+    min_samples = max(3, int(MIN_TRACK_SECONDS * fps / stride))
+    det_track: dict[tuple, dict] = {}  # (frame, det_index) -> track
+    for t in tracks:
+        pos = np.array([xy for _, _, xy in t["obs"]])
+        t["n"] = len(pos)
+        t["spread"] = float(
+            np.sqrt(((pos - pos.mean(axis=0)) ** 2).sum(axis=1).mean())
+        )
+        t["ok"] = t["n"] >= min_samples and t["spread"] >= MIN_TRACK_SPREAD_M
+        for f, pi, _xy in t["obs"]:
+            det_track[(f, pi)] = t
+
+    out: dict[int, list] = {}
+    for f, persons in frames.items():
+        kept = [
+            (det_track[(f, pi)], p)
+            for pi, p in enumerate(persons)
+            if det_track[(f, pi)]["ok"]
+        ]
+        by_side: dict[str, list] = {"near": [], "far": []}
+        for t, p in kept:
+            side = "near" if p["feet_court"][1] < net_y else "far"
+            by_side[side].append((t, p))
+        result = []
+        for side_dets in by_side.values():
+            side_dets.sort(key=lambda tp: -tp[0]["n"])
+            result.extend(p for _t, p in side_dets[:MAX_SIDE_PLAYERS])
+        out[f] = result
+    return out
 
 
 def _side_stats(
@@ -204,6 +291,15 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         idx += 1
     flush()
     cap.release()
+
+    raw_dets = sum(len(v) for v in frames.values())
+    frames = _filter_phantoms(frames, spec.length / 2, fps, STRIDE)
+    kept_dets = sum(len(v) for v in frames.values())
+    if raw_dets:
+        print(
+            f"[detect_players] {clip_id}: phantom filter kept "
+            f"{kept_dets}/{raw_dets} detections"
+        )
 
     stats = _side_stats(frames, spec.length / 2, fps, STRIDE)
     artifact = {"stride": STRIDE, "fps": fps,

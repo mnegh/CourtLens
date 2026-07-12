@@ -7,6 +7,7 @@ import {
   CourtSpec,
   EventData,
   Job,
+  PlayersData,
   ShotData,
   SpeedSummary,
   TrackData,
@@ -405,6 +406,7 @@ export default function AnalysisView({
   const [events, setEvents] = useState<EventData[]>([]);
   const [shots, setShots] = useState<ShotData[]>([]);
   const [stats, setStats] = useState<ClipStats | null>(null);
+  const [players, setPlayers] = useState<PlayersData | null>(null);
   const [spec, setSpec] = useState<CourtSpec | null>(null);
   const [cal, setCal] = useState<CalibrationData | null>(null);
   const [rallyCount, setRallyCount] = useState<number | null>(null);
@@ -426,6 +428,7 @@ export default function AnalysisView({
     api.listEvents(clip.id).then(setEvents);
     api.listShots(clip.id).then(setShots);
     api.getStats(clip.id).then(setStats).catch(() => setStats(null));
+    api.getPlayers(clip.id).then(setPlayers).catch(() => setPlayers(null));
     api
       .getScore(clip.id)
       .then((s) => setRallyCount(s.rallies.length))
@@ -462,6 +465,21 @@ export default function AnalysisView({
       ctrl.abort();
     };
   }, [clip.id, busy]);
+
+  useEffect(() => {
+    // timeupdate fires ~4x/s — too coarse for the live minimap dots and the
+    // scrubber playhead, so sample currentTime every animation frame while
+    // playing (same-value setFrame calls bail out without re-rendering)
+    let raf = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v && !v.paused && !v.ended)
+        setFrame(Math.min(total - 1, Math.round(v.currentTime * fps)));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [fps, total]);
 
   const seek = useCallback(
     (f: number) => {
@@ -763,6 +781,7 @@ export default function AnalysisView({
           cal={cal}
           events={events}
           stats={stats}
+          players={players}
           currentFrame={frame}
         />
         <QualityNote cal={cal} shots={shots} />

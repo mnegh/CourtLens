@@ -7,6 +7,19 @@ type Points = Record<string, [number, number]>;
 const MIN_GROUND = 4;
 const POSE_MIN = 6;
 
+const LOUPE = 180; // loupe box size, css px
+const ZOOM = 4; // magnification relative to the displayed canvas
+
+interface Hover {
+  u: number; // video coords
+  v: number;
+  cx: number; // css px within the canvas
+  cy: number;
+  scale: number; // video px per css px
+  boxW: number; // canvas css size, for loupe edge-flipping
+  boxH: number;
+}
+
 export default function CalibrationCanvas({
   clip,
   onCalibrated,
@@ -23,6 +36,7 @@ export default function CalibrationCanvas({
   const [result, setResult] = useState<CalibrationData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [hover, setHover] = useState<Hover | null>(null);
   const dragging = useRef<string | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
 
@@ -65,6 +79,21 @@ export default function CalibrationCanvas({
     ];
   };
 
+  const trackHover = (e: React.PointerEvent) => {
+    const r = svgRef.current!.getBoundingClientRect();
+    const cx = e.clientX - r.left;
+    const cy = e.clientY - r.top;
+    setHover({
+      u: (cx / r.width) * clip.width!,
+      v: (cy / r.height) * clip.height!,
+      cx,
+      cy,
+      scale: clip.width! / r.width,
+      boxW: r.width,
+      boxH: r.height,
+    });
+  };
+
   const placePoint = (e: React.PointerEvent) => {
     if (dragging.current || !activeId) return;
     const [u, v] = toVideoCoords(e);
@@ -98,12 +127,17 @@ export default function CalibrationCanvas({
           viewBox={`0 0 ${clip.width} ${clip.height}`}
           onPointerDown={placePoint}
           onPointerMove={(e) => {
+            trackHover(e);
             if (!dragging.current) return;
             const [u, v] = toVideoCoords(e);
             setPoints((p) => ({ ...p, [dragging.current!]: [u, v] }));
             setResult(null);
           }}
           onPointerUp={() => (dragging.current = null)}
+          onPointerLeave={() => {
+            dragging.current = null;
+            setHover(null);
+          }}
         >
           <image
             href={api.frameUrl(clip.id)}
@@ -136,6 +170,59 @@ export default function CalibrationCanvas({
             </g>
           ))}
         </svg>
+        {hover &&
+          (() => {
+            // magnified square around the cursor, flipped away from edges
+            const region = (LOUPE / ZOOM) * hover.scale; // video px shown
+            const gap = region * 0.05; // crosshair opening at the center
+            const left =
+              hover.cx + 18 + LOUPE > hover.boxW
+                ? hover.cx - 18 - LOUPE
+                : hover.cx + 18;
+            const top =
+              hover.cy - 18 - LOUPE < 0 ? hover.cy + 18 : hover.cy - 18 - LOUPE;
+            return (
+              <div
+                className="calib-loupe"
+                style={{ left, top, width: LOUPE, height: LOUPE }}
+              >
+                <svg
+                  viewBox={`${hover.u - region / 2} ${hover.v - region / 2} ${region} ${region}`}
+                >
+                  <image
+                    href={api.frameUrl(clip.id)}
+                    width={clip.width}
+                    height={clip.height}
+                  />
+                  {result?.overlay_lines.map((l, i) => (
+                    <polyline
+                      key={i}
+                      points={l.points.map(([u, v]) => `${u},${v}`).join(" ")}
+                      className={
+                        l.elevated ? "overlay-line elevated" : "overlay-line"
+                      }
+                    />
+                  ))}
+                  {Object.entries(points).map(([id, [u, v]]) => (
+                    <circle
+                      key={id}
+                      cx={u}
+                      cy={v}
+                      r={region / 26}
+                      className="loupe-point"
+                    />
+                  ))}
+                  <g className="loupe-cross">
+                    <line x1={hover.u - region / 2} y1={hover.v} x2={hover.u - gap} y2={hover.v} />
+                    <line x1={hover.u + gap} y1={hover.v} x2={hover.u + region / 2} y2={hover.v} />
+                    <line x1={hover.u} y1={hover.v - region / 2} x2={hover.u} y2={hover.v - gap} />
+                    <line x1={hover.u} y1={hover.v + gap} x2={hover.u} y2={hover.v + region / 2} />
+                  </g>
+                </svg>
+                <span className="loupe-zoom num">{ZOOM}×</span>
+              </div>
+            );
+          })()}
       </div>
 
       <aside className="calib-sidebar">

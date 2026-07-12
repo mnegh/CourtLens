@@ -120,6 +120,24 @@ def get_heatmap(clip_id: str) -> FileResponse:
     return FileResponse(path, media_type="image/png")
 
 
+@router.get("/{clip_id}/players")
+def get_players(clip_id: str) -> dict:
+    """Strided player court positions for the live minimap (boxes and
+    keypoints stripped — the full artifact is megabytes)."""
+    path = clip_dir(clip_id) / "players.json"
+    if not path.exists():
+        raise HTTPException(404, "players not detected yet")
+    art = json.loads(path.read_text())
+    return {
+        "stride": art["stride"],
+        "fps": art["fps"],
+        "frames": {
+            fid: [p["feet_court"] for p in persons]
+            for fid, persons in art["frames"].items()
+        },
+    }
+
+
 @router.get("/{clip_id}/jobs")
 def clip_jobs(clip_id: str) -> list[Job]:
     with session() as s:

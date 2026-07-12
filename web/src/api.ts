@@ -65,6 +65,13 @@ export interface TrackData {
   raw_detections: ([number, number, number] | null)[];
 }
 
+export interface PlayersData {
+  stride: number;
+  fps: number;
+  /** strided frame index -> court [x, y] per detected player */
+  frames: Record<string, [number, number][]>;
+}
+
 export interface EventData {
   id: string;
   clip_id: string;
@@ -189,6 +196,10 @@ export const api = {
       `/api/clips/${id}/score?golden_point=${goldenPoint}&best_of=${bestOf}`,
     ).then((r) => json<ScoreData>(r)),
   heatmapUrl: (id: string) => `/api/clips/${id}/heatmap`,
+  getPlayers: (id: string) =>
+    fetch(`/api/clips/${id}/players`).then((r) =>
+      r.status === 404 ? null : json<PlayersData>(r),
+    ),
   updateRally: (rallyId: string, winner: "near" | "far" | null) =>
     fetch(`/api/rallies/${rallyId}`, {
       method: "PATCH",

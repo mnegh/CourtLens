@@ -1,7 +1,14 @@
-import { useState } from "react";
-import { api, CalibrationData, ClipStats, CourtSpec, EventData } from "../api";
+import { useMemo, useState } from "react";
+import {
+  api,
+  CalibrationData,
+  ClipStats,
+  CourtSpec,
+  EventData,
+  PlayersData,
+} from "../api";
 import Minimap, { bounceStatus, MINIMAP_PAD } from "./Minimap";
-import { Toggle } from "./ui";
+import { FAR_COLOR, NEAR_COLOR, Toggle } from "./ui";
 
 /** Right-rail court card: bounce map / footwork heatmap tabs. */
 export default function CourtCard({
@@ -10,6 +17,7 @@ export default function CourtCard({
   cal,
   events,
   stats,
+  players,
   currentFrame,
 }: {
   clipId: string;
@@ -17,6 +25,7 @@ export default function CourtCard({
   cal: CalibrationData | null;
   events: EventData[];
   stats: ClipStats | null;
+  players: PlayersData | null;
   currentFrame: number;
 }) {
   const [tab, setTab] = useState<"bounces" | "heat">("bounces");
@@ -28,6 +37,33 @@ export default function CourtCard({
   );
   const hasBlind = !!(cal?.visible_court && cal.visible_court.length >= 3);
   const movement = stats?.movement;
+
+  // Detection runs every `stride` frames — show the sample nearest the
+  // playhead, but only if it's fresh (dots vanish rather than go stale).
+  const sampledFrames = useMemo(
+    () =>
+      players
+        ? Object.keys(players.frames)
+            .map(Number)
+            .sort((a, b) => a - b)
+        : [],
+    [players],
+  );
+  const livePlayers = useMemo(() => {
+    if (!players || sampledFrames.length === 0) return null;
+    let lo = 0,
+      hi = sampledFrames.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sampledFrames[mid] < currentFrame) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = sampledFrames[lo];
+    if (lo > 0 && currentFrame - sampledFrames[lo - 1] < best - currentFrame)
+      best = sampledFrames[lo - 1];
+    if (Math.abs(best - currentFrame) > players.stride * 2) return null;
+    return players.frames[String(best)];
+  }, [players, sampledFrames, currentFrame]);
 
   return (
     <section className="section section-pad" data-screen-label="Court">
@@ -88,6 +124,16 @@ export default function CourtCard({
                     </circle>
                   );
                 })}
+                {livePlayers?.map(([x, y], i) => (
+                  <circle
+                    key={`p${i}`}
+                    cx={x}
+                    cy={y}
+                    r={0.42}
+                    className="player-dot"
+                    fill={y < spec.length / 2 ? NEAR_COLOR : FAR_COLOR}
+                  />
+                ))}
               </Minimap>
             </div>
             <div className="court-legend-row">
@@ -95,6 +141,13 @@ export default function CourtCard({
                 <span className="dot" style={{ background: "#3ecf6e" }} />
                 in
               </span>
+              {players && (
+                <span className="legend">
+                  <span className="dot dot-ring" style={{ background: NEAR_COLOR }} />
+                  <span className="dot dot-ring" style={{ background: FAR_COLOR, marginLeft: -3 }} />
+                  players
+                </span>
+              )}
               {spec.sport === "tennis" && (
                 <>
                   <span className="legend">
