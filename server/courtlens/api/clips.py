@@ -112,9 +112,16 @@ def get_fx_video(clip_id: str) -> FileResponse:
     return FileResponse(path, media_type="video/mp4")
 
 
+PLAYER_IDS = ("near_a", "near_b", "far_a", "far_b")
+
+
 @router.get("/{clip_id}/heatmap")
-def get_heatmap(clip_id: str) -> FileResponse:
-    path = clip_dir(clip_id) / "heatmap.png"
+def get_heatmap(clip_id: str, player: str | None = None) -> FileResponse:
+    """Combined footwork heatmap, or one player's with ?player=near_a."""
+    if player is not None and player not in PLAYER_IDS:
+        raise HTTPException(422, f"player must be one of {PLAYER_IDS}")
+    name = f"heatmap_{player}.png" if player else "heatmap.png"
+    path = clip_dir(clip_id) / name
     if not path.exists():
         raise HTTPException(404, "heatmap not ready (run detect_players)")
     return FileResponse(path, media_type="image/png")
@@ -122,8 +129,8 @@ def get_heatmap(clip_id: str) -> FileResponse:
 
 @router.get("/{clip_id}/players")
 def get_players(clip_id: str) -> dict:
-    """Strided player court positions for the live minimap (boxes and
-    keypoints stripped — the full artifact is megabytes)."""
+    """Strided player court positions + identity for the live minimap
+    (boxes and keypoints stripped — the full artifact is megabytes)."""
     path = clip_dir(clip_id) / "players.json"
     if not path.exists():
         raise HTTPException(404, "players not detected yet")
@@ -132,7 +139,10 @@ def get_players(clip_id: str) -> dict:
         "stride": art["stride"],
         "fps": art["fps"],
         "frames": {
-            fid: [p["feet_court"] for p in persons]
+            fid: [
+                {"xy": p["feet_court"], "pid": p.get("pid")}
+                for p in persons
+            ]
             for fid, persons in art["frames"].items()
         },
     }

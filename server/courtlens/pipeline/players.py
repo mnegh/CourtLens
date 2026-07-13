@@ -11,6 +11,13 @@ stats. Artifact: <clip_dir>/players.json
 Side = court half by y (near < net_y). Distance covered uses greedy
 frame-to-frame matching of detections within each side (handles up to two
 players per side, i.e. padel doubles and tennis singles alike).
+
+Each kept detection also carries a persistent player id ("pid": near_a,
+near_b, far_a, far_b): filtered tracks are chained into at most two
+identities per side (a track fragment reattaches to the identity whose
+last position is nearest once it has ended). stats.players holds per-pid
+distance / average speed, and a per-pid footwork heatmap is rendered next
+to the combined one (heatmap_<pid>.png).
 """
 
 import json
@@ -162,6 +169,74 @@ def _filter_phantoms(
     return out
 
 
+def _assign_identities(frames: dict, net_y: float) -> None:
+    """Tag every kept detection with a persistent per-side player id.
+
+    Tracks (rebuilt on the filtered frames) fragment whenever a player is
+    missed for MAX_GAP_SAMPLES; fragments are chained into at most
+    MAX_SIDE_PLAYERS identities per side. A fragment may only join an
+    identity whose observation frames it does not share — two detections in
+    one frame are two people, so per-frame pid uniqueness holds by
+    construction. A track concurrent with both identities is a third entity
+    on that side (typically a filter-leaked spectator interleaving with the
+    real players) and gets no pid. Identities are named in order of first
+    appearance: near_a, near_b, far_a, far_b.
+    """
+    slots: dict[str, list[dict]] = {"near": [], "far": []}
+    for t in sorted(_build_tracks(frames), key=lambda t: t["obs"][0][0]):
+        ys = [xy[1] for _, _, xy in t["obs"]]
+        side = "near" if float(np.median(ys)) < net_y else "far"
+        t_frames = {f for f, _, _ in t["obs"]}
+        _, _, p0 = t["obs"][0]
+
+        def d_to(slot):
+            return float(np.hypot(p0[0] - slot["pos"][0], p0[1] - slot["pos"][1]))
+
+        compatible = [s for s in slots[side] if not (s["frames"] & t_frames)]
+        if compatible:
+            slot = min(compatible, key=d_to)
+        elif len(slots[side]) < MAX_SIDE_PLAYERS:
+            slot = {"pid": f"{side}_{'ab'[len(slots[side])]}",
+                    "frames": set()}
+            slots[side].append(slot)
+        else:
+            continue  # third concurrent entity — not a player identity
+        slot["frames"] |= t_frames
+        slot["pos"] = t["obs"][-1][2]
+        for f, pi, _xy in t["obs"]:
+            frames[f][pi]["pid"] = slot["pid"]
+
+
+def _player_stats(frames: dict, fps: float, stride: int) -> dict:
+    """Per-identity distance covered, mean position and average speed."""
+    by_pid: dict[str, list] = {}
+    for f, persons in sorted(frames.items()):
+        for p in persons:
+            pid = p.get("pid")
+            if pid:
+                by_pid.setdefault(pid, []).append((f, p["feet_court"]))
+    stats = {}
+    for pid, seq in sorted(by_pid.items()):
+        dist = 0.0
+        for (f0, a), (f1, b) in zip(seq, seq[1:]):
+            gap = (f1 - f0) / stride
+            if gap > MAX_GAP_SAMPLES:
+                continue  # identity re-attach after absence, not movement
+            step = float(np.hypot(b[0] - a[0], b[1] - a[1]))
+            if step <= MAX_STEP_M * max(1.0, gap):
+                dist += step
+        active_s = len(seq) * stride / fps
+        pos = np.array([xy for _, xy in seq])
+        stats[pid] = {
+            "distance_m": round(dist, 1),
+            "samples": len(seq),
+            "avg_speed_kmh": round(dist / active_s * 3.6, 1) if active_s else 0.0,
+            "mean_x": round(float(pos[:, 0].mean()), 2),
+            "mean_y": round(float(pos[:, 1].mean()), 2),
+        }
+    return stats
+
+
 def _side_stats(
     frames: dict, net_y: float, fps: float, stride: int
 ) -> dict:
@@ -301,7 +376,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             f"{kept_dets}/{raw_dets} detections"
         )
 
+    _assign_identities(frames, spec.length / 2)
     stats = _side_stats(frames, spec.length / 2, fps, STRIDE)
+    stats["players"] = _player_stats(frames, fps, STRIDE)
     artifact = {"stride": STRIDE, "fps": fps,
                 "frames": {str(k): v for k, v in frames.items()},
                 "stats": stats}
@@ -309,9 +386,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     from courtlens.effects.heatmap import render_heatmap
 
-    heat = render_heatmap(artifact, spec.lines, spec.width, spec.length)
+    all_pts = [p["feet_court"] for v in frames.values() for p in v]
+    heat = render_heatmap(all_pts, spec.lines, spec.width, spec.length)
     if heat is not None:
         cv2.imwrite(str(cdir / "heatmap.png"), heat)
+    for pid in stats["players"]:
+        pts = [p["feet_court"] for v in frames.values() for p in v
+               if p.get("pid") == pid]
+        heat = render_heatmap(pts, spec.lines, spec.width, spec.length)
+        if heat is not None:
+            cv2.imwrite(str(cdir / f"heatmap_{pid}.png"), heat)
     on_progress(1.0)
     print(f"[detect_players] {clip_id}: {sum(len(v) for v in frames.values())} "
           f"detections, near {stats['near']['distance_m']}m / "

@@ -19,14 +19,10 @@ SIGMA_M = 0.6  # spatial smoothing of the footwork density
 HEAT_OPACITY = 0.75
 
 
-def render_heatmap(players: dict, spec_lines: list,
+def render_heatmap(positions: list, spec_lines: list,
                    court_w: float, court_l: float) -> np.ndarray | None:
-    """players.json dict -> BGR heatmap image, or None with no positions."""
-    pts = np.array([
-        p["feet_court"]
-        for persons in players["frames"].values()
-        for p in persons
-    ], dtype=np.float64).reshape(-1, 2)
+    """Court [x, y] positions -> BGR heatmap image, or None when empty."""
+    pts = np.array(positions, dtype=np.float64).reshape(-1, 2)
     if len(pts) == 0:
         return None
 

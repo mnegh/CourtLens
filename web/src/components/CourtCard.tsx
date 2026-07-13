@@ -8,7 +8,13 @@ import {
   PlayersData,
 } from "../api";
 import Minimap, { bounceStatus, MINIMAP_PAD } from "./Minimap";
-import { FAR_COLOR, NEAR_COLOR, Toggle } from "./ui";
+import {
+  FAR_COLOR,
+  NEAR_COLOR,
+  PLAYER_COLORS,
+  PLAYER_TAGS,
+  Toggle,
+} from "./ui";
 
 /** Right-rail court card: bounce map / footwork heatmap tabs. */
 export default function CourtCard({
@@ -31,6 +37,7 @@ export default function CourtCard({
   const [tab, setTab] = useState<"bounces" | "heat">("bounces");
   const [blind, setBlind] = useState(true);
   const [heatOk, setHeatOk] = useState(true);
+  const [heatWho, setHeatWho] = useState<string>("all");
 
   const bounces = events.filter(
     (e) => e.type === "floor_bounce" && e.court_x != null && e.court_y != null,
@@ -124,15 +131,20 @@ export default function CourtCard({
                     </circle>
                   );
                 })}
-                {livePlayers?.map(([x, y], i) => (
+                {livePlayers?.map((p, i) => (
                   <circle
                     key={`p${i}`}
-                    cx={x}
-                    cy={y}
+                    cx={p.xy[0]}
+                    cy={p.xy[1]}
                     r={0.42}
                     className="player-dot"
-                    fill={y < spec.length / 2 ? NEAR_COLOR : FAR_COLOR}
-                  />
+                    fill={
+                      (p.pid && PLAYER_COLORS[p.pid]) ||
+                      (p.xy[1] < spec.length / 2 ? NEAR_COLOR : FAR_COLOR)
+                    }
+                  >
+                    {p.pid && <title>{PLAYER_TAGS[p.pid]}</title>}
+                  </circle>
                 ))}
               </Minimap>
             </div>
@@ -186,8 +198,9 @@ export default function CourtCard({
         <>
           {heatOk ? (
             <img
+              key={heatWho}
               className="heatmap-img"
-              src={api.heatmapUrl(clipId)}
+              src={api.heatmapUrl(clipId, heatWho === "all" ? undefined : heatWho)}
               alt="Footwork heatmap"
               onError={() => setHeatOk(false)}
             />
@@ -199,16 +212,48 @@ export default function CourtCard({
           )}
           {heatOk && (
             <>
+              {movement?.players && Object.keys(movement.players).length > 0 && (
+                <div className="heat-players seg">
+                  <button
+                    className={heatWho === "all" ? "active" : ""}
+                    onClick={() => setHeatWho("all")}
+                  >
+                    All
+                  </button>
+                  {Object.keys(movement.players)
+                    .sort()
+                    .map((pid) => (
+                      <button
+                        key={pid}
+                        className={heatWho === pid ? "active" : ""}
+                        style={{ color: PLAYER_COLORS[pid] }}
+                        onClick={() => setHeatWho(pid)}
+                      >
+                        {PLAYER_TAGS[pid] ?? pid}
+                      </button>
+                    ))}
+                </div>
+              )}
               <div className="heat-scale">
                 <span>low</span>
                 <div className="ramp" />
                 <span>high</span>
               </div>
               <div className="court-note num">
-                position density
-                {movement
-                  ? ` · near ${movement.near?.distance_m ?? 0} m / far ${movement.far?.distance_m ?? 0} m covered`
-                  : ""}
+                {heatWho !== "all" && movement?.players?.[heatWho] ? (
+                  <>
+                    {PLAYER_TAGS[heatWho] ?? heatWho} ·{" "}
+                    {movement.players[heatWho].distance_m} m covered · avg{" "}
+                    {movement.players[heatWho].avg_speed_kmh} km/h
+                  </>
+                ) : (
+                  <>
+                    position density
+                    {movement
+                      ? ` · near ${movement.near?.distance_m ?? 0} m / far ${movement.far?.distance_m ?? 0} m covered`
+                      : ""}
+                  </>
+                )}
               </div>
             </>
           )}

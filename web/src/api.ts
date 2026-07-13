@@ -65,11 +65,13 @@ export interface TrackData {
   raw_detections: ([number, number, number] | null)[];
 }
 
+export type PlayerId = "near_a" | "near_b" | "far_a" | "far_b";
+
 export interface PlayersData {
   stride: number;
   fps: number;
-  /** strided frame index -> court [x, y] per detected player */
-  frames: Record<string, [number, number][]>;
+  /** strided frame index -> court position + identity per detected player */
+  frames: Record<string, { xy: [number, number]; pid: PlayerId | null }[]>;
 }
 
 export interface EventData {
@@ -110,6 +112,17 @@ export interface SpeedSummary {
   avg_net_clearance_m?: number;
 }
 
+export interface SideMovement {
+  distance_m: number;
+  samples: number;
+  mean_x: number | null;
+  mean_y: number | null;
+}
+
+export interface PlayerMovement extends SideMovement {
+  avg_speed_kmh: number;
+}
+
 export interface ClipStats {
   sport: string;
   shots: SpeedSummary;
@@ -117,10 +130,11 @@ export interface ClipStats {
   by_player: Record<string, SpeedSummary>;
   bounce_zones: Record<string, number>;
   line_calls: Record<string, number> | null;
-  movement: Record<
-    string,
-    { distance_m: number; samples: number; mean_x: number | null; mean_y: number | null }
-  > | null;
+  movement: {
+    near?: SideMovement;
+    far?: SideMovement;
+    players?: Record<string, PlayerMovement>;
+  } | null;
 }
 
 export interface ScoreSnapshot {
@@ -195,7 +209,8 @@ export const api = {
     fetch(
       `/api/clips/${id}/score?golden_point=${goldenPoint}&best_of=${bestOf}`,
     ).then((r) => json<ScoreData>(r)),
-  heatmapUrl: (id: string) => `/api/clips/${id}/heatmap`,
+  heatmapUrl: (id: string, player?: string) =>
+    `/api/clips/${id}/heatmap${player ? `?player=${player}` : ""}`,
   getPlayers: (id: string) =>
     fetch(`/api/clips/${id}/players`).then((r) =>
       r.status === 404 ? null : json<PlayersData>(r),

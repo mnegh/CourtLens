@@ -3,6 +3,21 @@
 export const NEAR_COLOR = "#3ecf6e";
 export const FAR_COLOR = "#5a8dee";
 
+/** Per-identity colors/tags — hues stay green-ish (near) and blue-ish
+ * (far) so side reads at a glance; must match effects/pose_overlay.py. */
+export const PLAYER_COLORS: Record<string, string> = {
+  near_a: "#3ecf6e",
+  near_b: "#3ecfcf",
+  far_a: "#5a8dee",
+  far_b: "#c98bff",
+};
+export const PLAYER_TAGS: Record<string, string> = {
+  near_a: "N1",
+  near_b: "N2",
+  far_a: "F1",
+  far_b: "F2",
+};
+
 /** Confidence displayed as a quiet tier pill, never a raw percentage. */
 export function confTier(c: number | null | undefined): {
   label: string;

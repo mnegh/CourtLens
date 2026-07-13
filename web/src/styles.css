@@ -1346,6 +1346,10 @@ h2.section-title {
   display: block;
   border-radius: 12px;
 }
+.heat-players {
+  margin-top: 10px;
+  display: inline-flex;
+}
 .heat-scale {
   display: flex;
   align-items: center;
