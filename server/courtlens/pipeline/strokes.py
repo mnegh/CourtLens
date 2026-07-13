@@ -1,13 +1,26 @@
 """classify_strokes stage: pose at contact -> stroke type per shot.
 
 For each hit with an attributed player, crop that player's box (from the
-detect_players artifact, nearest sampled frame) at the hit frame ±1, run
-KeypointRCNN on the crops, extract normalized pose features, and classify
-with the LightGBM trained on THETIS + the Roboflow tennis-pose dataset
-(forehand / backhand / volley / serve / ready_position). ready_position is
-a rejection class — it means the crop shows no stroke, and maps to
-stroke=unknown. Serve shots detected by rally position keep their kinematic
-is_serve flag; the pose classifier's own "serve" prediction is corroborating.
+detect_players artifact, nearest sampled frame) around the hit frame, run
+pose estimation on the crops, extract normalized pose features, and
+classify with a sport-specific LightGBM:
+
+  - tennis (default): stroke_lgbm.txt, trained on THETIS + Roboflow tennis
+    pose (forehand / backhand / volley / serve / ready_position); one
+    static-pose row per crop at hit±1, probabilities averaged.
+  - padel: stroke_lgbm_padel.txt, trained on PadelTracker100 (forehand /
+    backhand / smash / ready_position — no volley class in the source, and
+    the underhand padel serve is kinematically a forehand). Temporal rows
+    (static pose + swing-direction deltas across ±1 and ±2 frames, plus a
+    ball-relative block from the smoothed track — see ball_features) are
+    scored at several offsets around the hit frame and the most confident
+    stroke verdict wins: the model is trained tightly around contact, and
+    detected hit frames sit 4-6 frames off true contact often enough that
+    scoring only the hit frame reads as ready_position.
+
+ready_position is a rejection class — it means the crop shows no stroke,
+and maps to stroke=unknown. Serve shots detected by rally position keep
+their kinematic is_serve flag regardless of sport.
 """
 
 import json
@@ -19,12 +32,25 @@ from sqlmodel import select
 
 from courtlens.config import WEIGHTS_DIR, clip_dir
 from courtlens.db import session
-from courtlens.db.models import Shot
-from courtlens.models_ml.stroke_features import STROKE_CLASSES, pose_features
+from courtlens.db.models import Calibration, Shot
+from courtlens.models_ml.stroke_features import (
+    BALL_SPAN,
+    DELTA_SPANS,
+    PADEL_STROKE_CLASSES,
+    STROKE_CLASSES,
+    ball_features,
+    pose_features,
+    temporal_features,
+)
 
-MODEL_PATH = WEIGHTS_DIR / "stroke_lgbm.txt"
+MODEL_PATHS = {
+    "tennis": WEIGHTS_DIR / "stroke_lgbm.txt",
+    "padel": WEIGHTS_DIR / "stroke_lgbm_padel.txt",
+}
+CLASSES = {"tennis": STROKE_CLASSES, "padel": PADEL_STROKE_CLASSES}
 CROP_MARGIN = 0.35  # fraction of box size added around the player crop
 MIN_PROB = 0.45
+PADEL_CENTERS = (-6, -4, -2, 0, 2, 4, 6)  # hit offsets searched (timing jitter)
 # below this box height there isn't enough pixel signal for any pose model
 # (ViTPose+ small holds PCK 0.975 down to 45px — see eval_pose_small.py —
 # which unlocked tennis far players; KeypointRCNN needed 80)
@@ -39,13 +65,22 @@ def _crop(frame: np.ndarray, box: list) -> np.ndarray | None:
     y1, y2 = int(max(y1 - my, 0)), int(min(y2 + my, frame.shape[0]))
     if x2 - x1 < 20 or y2 - y1 < 20:
         return None
-    return frame[y1:y2, x1:x2]
+    return frame[y1:y2, x1:x2], (x1, y1)
 
 
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     players_file = cdir / "players.json"
-    if not MODEL_PATH.exists() or not players_file.exists():
+
+    with session() as s:
+        cal = s.exec(
+            select(Calibration).where(Calibration.clip_id == clip_id)
+        ).first()
+    sport = cal.sport if cal is not None and cal.sport in MODEL_PATHS else "tennis"
+    model_path = MODEL_PATHS[sport]
+    classes = CLASSES[sport]
+
+    if not model_path.exists() or not players_file.exists():
         print(f"[classify_strokes] {clip_id}: model or players artifact missing, skipping")
         on_progress(1.0)
         return {}
@@ -54,7 +89,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     from courtlens.models_ml.pose import PoseEstimator
 
-    booster = lgb.Booster(model_file=str(MODEL_PATH))
+    booster = lgb.Booster(model_file=str(model_path))
     pdata = json.loads(players_file.read_text())
     pframes = {int(k): v for k, v in pdata["frames"].items()}
     stride = pdata.get("stride", 3)
@@ -64,12 +99,18 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     track = json.loads((cdir / "track.json").read_text())
     points = track["points"]
 
-    # one sequential decode pass gathering hit_frame±1 for every shot
-    # (CAP_PROP_POS_FRAMES seeking is frame-inaccurate on H.264)
+    # one sequential decode pass gathering the frames around every hit
+    # (CAP_PROP_POS_FRAMES seeking is frame-inaccurate on H.264); padel
+    # searches offsets around the hit and adds delta context, tennis only
+    # needs hit±1
+    reach = (
+        max(PADEL_CENTERS) + max(DELTA_SPANS) if sport == "padel" else 1
+    )
     wanted: set[int] = set()
     for shot in shots:
         wanted.update(
-            f for f in (shot.hit_frame - 1, shot.hit_frame, shot.hit_frame + 1)
+            f
+            for f in range(shot.hit_frame - reach, shot.hit_frame + reach + 1)
             if f >= 0
         )
     hit_frames: dict[int, np.ndarray] = {}
@@ -109,30 +150,86 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             shot.stroke = "unknown"
             continue
 
-        crops = []
-        for f in (shot.hit_frame - 1, shot.hit_frame, shot.hit_frame + 1):
-            frame = hit_frames.get(max(f, 0))
-            if frame is not None:
-                c = _crop(frame, box)
-                if c is not None:
-                    crops.append(c)
-        feats = [
-            ft for ft in (pose_features(k) for k in pose.estimate(crops))
-            if ft is not None
-        ] if crops else []
-        if not feats:
-            shot.stroke = "unknown"
-            continue
-        probs = booster.predict(np.array(feats)).mean(axis=0)
-        best = int(np.argmax(probs))
-        label = STROKE_CLASSES[best]
-        if probs[best] >= MIN_PROB and label != "ready_position":
+        # same box for every offset, so crop coordinates stay comparable
+        offsets = [
+            o for o in range(-reach, reach + 1)
+            if hit_frames.get(shot.hit_frame + o) is not None
+        ]
+        crops, origin = [], (0, 0)
+        for o in offsets:
+            r = _crop(hit_frames[shot.hit_frame + o], box)
+            if r is not None:
+                crops.append(r[0])
+                origin = r[1]
+        kps_by_off = (
+            dict(zip(offsets, pose.estimate(crops)))
+            if len(crops) == len(offsets)
+            else {}
+        )
+
+        def ball_at(o):
+            """Smoothed ball position at hit+o, shifted into crop coords."""
+            f = shot.hit_frame + o
+            if 0 <= f < len(points) and points[f] is not None:
+                return np.array(points[f], dtype=np.float64) - origin
+            return None
+        if sport == "padel":
+            # temporal rows at each searched offset; the most confident
+            # stroke verdict anywhere in the window wins
+            feats = []
+            for c in PADEL_CENTERS:
+                mid = kps_by_off.get(c)
+                if mid is None:
+                    continue
+                ft = temporal_features(
+                    mid,
+                    [
+                        (kps_by_off.get(c - s), kps_by_off.get(c + s))
+                        for s in DELTA_SPANS
+                    ],
+                )
+                if ft is not None:
+                    bf = ball_features(
+                        mid,
+                        ball_at(c - BALL_SPAN),
+                        ball_at(c),
+                        ball_at(c + BALL_SPAN),
+                    )
+                    feats.append(np.concatenate([ft, bf]))
+            if not feats:
+                shot.stroke = "unknown"
+                continue
+            stroke_probs = booster.predict(np.array(feats))[
+                :, : classes.index("ready_position")
+            ]
+            ri, ci = np.unravel_index(
+                int(np.argmax(stroke_probs)), stroke_probs.shape
+            )
+            best_prob = float(stroke_probs[ri, ci])
+            label = classes[int(ci)]
+            confident = best_prob >= MIN_PROB
+        else:
+            feats = [
+                ft
+                for ft in (pose_features(k) for k in kps_by_off.values())
+                if ft is not None
+            ]
+            if not feats:
+                shot.stroke = "unknown"
+                continue
+            probs = booster.predict(np.array(feats)).mean(axis=0)
+            best = int(np.argmax(probs))
+            label = classes[best]
+            best_prob = float(probs[best])
+            confident = best_prob >= MIN_PROB and label != "ready_position"
+        if confident:
             shot.stroke = label
-            shot.stroke_confidence = round(float(probs[best]), 3)
+            shot.stroke_confidence = round(best_prob, 3)
             updated += 1
         else:
-            # ready_position = the crop shows no stroke (wrong player or
-            # between shots) -> honest unknown rather than a guess
+            # low confidence / ready_position = the crops show no clear
+            # stroke (wrong player, between shots, or off-domain pose)
+            # -> honest unknown rather than a guess
             shot.stroke = "unknown"
             shot.stroke_confidence = None
         on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
