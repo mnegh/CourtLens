@@ -26,23 +26,45 @@ export default function App() {
   const open = clips.find((c) => c.id === openId) ?? null;
 
   // Poll clips + jobs; fast while anything is running, slow when idle.
+  // Jobs are only refetched for clips that might still change (ingesting/
+  // uploaded, or with a pending/running job) — a settled clip's job list
+  // is immutable until the user triggers an action, and every action goes
+  // through bumpPoll() which restarts with one full fetch.
   useEffect(() => {
     let stop = false;
     let timer: number | undefined;
+    let known: Record<string, Job[]> = {};
+    let fetchAll = true;
     const tick = async () => {
       if (stop) return;
       try {
         const list = await api.listClips();
         if (stop) return;
         setClips(list);
+        const wanted = list.filter(
+          (c) =>
+            fetchAll ||
+            c.status === "ingesting" ||
+            c.status === "uploaded" ||
+            !(c.id in known) ||
+            known[c.id].some(
+              (j) => j.status === "pending" || j.status === "running",
+            ),
+        );
+        fetchAll = false;
         const entries = await Promise.all(
-          list.map(async (c) => [c.id, await api.clipJobs(c.id)] as const),
+          wanted.map(async (c) => [c.id, await api.clipJobs(c.id)] as const),
         );
         if (stop) return;
-        setJobsByClip(Object.fromEntries(entries));
+        const ids = new Set(list.map((c) => c.id));
+        known = Object.fromEntries(
+          Object.entries(known).filter(([id]) => ids.has(id)),
+        );
+        for (const [id, js] of entries) known[id] = js;
+        setJobsByClip(known);
         const busy =
           list.some((c) => c.status === "ingesting" || c.status === "uploaded") ||
-          entries.some(([, js]) =>
+          Object.values(known).some((js) =>
             js.some((j) => j.status === "pending" || j.status === "running"),
           );
         timer = window.setTimeout(tick, busy ? 1500 : 8000);
