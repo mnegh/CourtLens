@@ -14,7 +14,16 @@ import {
 } from "../api";
 import CourtCard from "./CourtCard";
 import ScoreRallies from "./ScoreRallies";
-import { confTier, FAR_COLOR, fmtTime, NEAR_COLOR, Seg, Toggle } from "./ui";
+import {
+  confTier,
+  FAR_COLOR,
+  fmtTime,
+  NEAR_COLOR,
+  PLAYER_COLORS,
+  PLAYER_TAGS,
+  Seg,
+  Toggle,
+} from "./ui";
 
 /* ---------------- shot table ---------------- */
 
@@ -225,6 +234,47 @@ function MatchStats({
               <span className="dot" style={{ background: FAR_COLOR }} />
             </span>
           </div>
+        </div>
+      )}
+
+      {stats?.by_player_id && Object.keys(stats.by_player_id).length > 0 && (
+        <div className="player-split">
+          <div className="head">PER PLAYER · IDENTITY</div>
+          <div className="pid-row pid-head num">
+            <span />
+            <span>shots</span>
+            <span>avg</span>
+            <span>max</span>
+            <span>dist</span>
+            <span className="pid-strokes">strokes</span>
+          </div>
+          {Object.entries(stats.by_player_id).map(([pid, p]) => {
+            const avg = p.avg_kmh_3d ?? p.avg_kmh;
+            const max = p.max_kmh_3d ?? p.max_kmh;
+            const dist = stats.movement?.players?.[pid]?.distance_m;
+            const mix = p.strokes
+              ? Object.entries(p.strokes)
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([st, n]) => `${n} ${st.slice(0, 2)}`)
+                  .join(" · ")
+              : "";
+            return (
+              <div className="pid-row num" key={pid}>
+                <span className="pid-tag">
+                  <span
+                    className="dot"
+                    style={{ background: PLAYER_COLORS[pid] ?? "#888" }}
+                  />
+                  {PLAYER_TAGS[pid] ?? pid}
+                </span>
+                <span>{p.count}</span>
+                <span>{avg != null ? Math.round(avg) : "—"}</span>
+                <span>{max != null ? Math.round(max) : "—"}</span>
+                <span>{dist != null ? `${Math.round(dist)} m` : "—"}</span>
+                <span className="pid-strokes">{mix || "—"}</span>
+              </div>
+            );
+          })}
         </div>
       )}
       {!stats && (

@@ -98,6 +98,7 @@ export interface ShotData {
   net_clearance_m: number | null;
   is_serve: boolean;
   player: "near" | "far" | null;
+  player_id: PlayerId | null;
   stroke: string | null;
   stroke_confidence: number | null;
   confidence: number;
@@ -128,6 +129,10 @@ export interface ClipStats {
   shots: SpeedSummary;
   serves: SpeedSummary;
   by_player: Record<string, SpeedSummary>;
+  by_player_id: Record<
+    string,
+    SpeedSummary & { strokes?: Record<string, number> }
+  > | null;
   bounce_zones: Record<string, number>;
   line_calls: Record<string, number> | null;
   movement: {

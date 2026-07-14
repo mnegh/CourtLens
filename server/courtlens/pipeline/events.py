@@ -455,6 +455,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if best is not None:
                 net_y = get_spec(sport).length / 2
                 ev["player"] = "near" if best["feet_court"][1] < net_y else "far"
+                ev["player_id"] = best.get("pid")
     on_progress(0.7)
 
     with session() as s:

@@ -51,6 +51,9 @@ class Event(SQLModel, table=True):
     confidence: float = 1.0
     source: str = "auto"  # auto | manual
     player: str | None = None  # near | far (side attribution for hits)
+    # persistent identity of the hitter (near_a/near_b/far_a/far_b) when
+    # the nearest detection carries one — see pipeline/players.py
+    player_id: str | None = None
     # Court-plane position (meters) at the event frame, when calibrated
     court_x: float | None = None
     court_y: float | None = None
@@ -74,6 +77,7 @@ class Shot(SQLModel, table=True):
     net_clearance_m: float | None = None  # min height over the sagged tape (3D fit)
     is_serve: bool = False  # first hit of its rally
     player: str | None = None  # near | far (inherited from the hit event)
+    player_id: str | None = None  # near_a/... identity (from the hit event)
     stroke: str | None = None  # forehand | backhand | volley | serve | unknown
     stroke_confidence: float | None = None
     confidence: float = 0.0

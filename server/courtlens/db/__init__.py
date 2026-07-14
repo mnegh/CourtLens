@@ -31,6 +31,8 @@ _MIGRATIONS = [
     ("shot", "player", "TEXT"),
     ("shot", "stroke", "TEXT"),
     ("shot", "stroke_confidence", "FLOAT"),
+    ("event", "player_id", "TEXT"),
+    ("shot", "player_id", "TEXT"),
 ]
 
 

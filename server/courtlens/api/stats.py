@@ -85,6 +85,23 @@ def clip_stats(clip_id: str) -> dict:
         for side in ("near", "far")
     }
 
+    # per-identity breakdown (near_a/... from detect_players tracking);
+    # older clips have no player_id on shots -> None
+    by_player_id = None
+    pids = sorted({sh.player_id for sh in shots if sh.player_id})
+    if pids:
+        by_player_id = {}
+        for pid in pids:
+            ps = [sh for sh in shots if sh.player_id == pid]
+            d = _speed_summary(ps)
+            strokes: dict[str, int] = {}
+            for sh in ps:
+                if sh.stroke and sh.stroke != "unknown":
+                    strokes[sh.stroke] = strokes.get(sh.stroke, 0) + 1
+            if strokes:
+                d["strokes"] = strokes
+            by_player_id[pid] = d
+
     movement = None
     pfile = clip_dir(clip_id) / "players.json"
     if pfile.exists():
@@ -95,6 +112,7 @@ def clip_stats(clip_id: str) -> dict:
         "shots": _speed_summary(shots),
         "serves": _speed_summary(serves),
         "by_player": by_player,
+        "by_player_id": by_player_id,
         "bounce_zones": zones,
         "line_calls": out_calls if spec.sport == "tennis" else None,
         "movement": movement,

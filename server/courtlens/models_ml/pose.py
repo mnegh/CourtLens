@@ -48,6 +48,42 @@ class PoseEstimator:
             model = VitPoseForPoseEstimation.from_pretrained(MODEL_ID)
         self.model = model.eval().to(self.device)
 
+    def _preprocess(self, chunk: list[np.ndarray]) -> torch.Tensor:
+        """cv2 replacement for the HF processor's per-crop affine.
+
+        The processor warps each crop with an order-3 scipy spline — 3.2 ms
+        per crop, 60% of the whole pose stage. Building the SAME warp matrix
+        (get_warp_matrix, mmpose center/scale convention) and letting
+        cv2.warpAffine do it bilinearly is ~50x faster and moves keypoints
+        by <0.2 px (post-processing still maps outputs back through the
+        identical center/scale, so coordinates stay consistent).
+        """
+        from transformers.models.vitpose.image_processing_vitpose import (
+            box_to_center_and_scale, get_warp_matrix,
+        )
+
+        h_in, w_in = self.processor.size["height"], self.processor.size["width"]
+        mean = np.array(self.processor.image_mean, dtype=np.float32)
+        std = np.array(self.processor.image_std, dtype=np.float32)
+        tensors = []
+        for f in chunk:
+            h, w = f.shape[:2]
+            center, scale = box_to_center_and_scale(
+                (0.0, 0.0, float(w), float(h)), w_in, h_in
+            )
+            m = get_warp_matrix(
+                0.0, center * 2.0,
+                np.array((w_in, h_in), dtype=np.float64) - 1.0,
+                scale * 200.0,
+            )
+            warped = cv2.warpAffine(
+                cv2.cvtColor(f, cv2.COLOR_BGR2RGB), m, (w_in, h_in),
+                flags=cv2.INTER_LINEAR,
+            )
+            arr = (warped.astype(np.float32) / 255.0 - mean) / std
+            tensors.append(np.rollaxis(arr, 2, 0))
+        return torch.from_numpy(np.stack(tensors))
+
     @torch.no_grad()
     def estimate(self, frames_bgr: list[np.ndarray]) -> list[np.ndarray | None]:
         """Per crop: 17x3 (x, y, score in [0, 1]) in crop pixels, or None.
@@ -58,16 +94,15 @@ class PoseEstimator:
         results: list[np.ndarray | None] = []
         for i in range(0, len(frames_bgr), self.BATCH):
             chunk = frames_bgr[i:i + self.BATCH]
-            images = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in chunk]
             boxes = [[[0.0, 0.0, f.shape[1], f.shape[0]]] for f in chunk]
-            inputs = self.processor(
-                images, boxes=boxes, return_tensors="pt"
-            ).to(self.device)
-            # ViTPose+ is a mixture-of-experts model; index 0 = the COCO expert
-            inputs["dataset_index"] = torch.zeros(
-                len(images), dtype=torch.long, device=self.device
+            pixel_values = self._preprocess(chunk).to(self.device)
+            out = self.model(
+                pixel_values=pixel_values,
+                # ViTPose+ is a mixture-of-experts model; 0 = the COCO expert
+                dataset_index=torch.zeros(
+                    len(chunk), dtype=torch.long, device=self.device
+                ),
             )
-            out = self.model(**inputs)
             for r in self.processor.post_process_pose_estimation(out, boxes=boxes):
                 kp = r[0]["keypoints"].cpu().numpy().astype(np.float64)
                 sc = r[0]["scores"].cpu().numpy().astype(np.float64)

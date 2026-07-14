@@ -114,6 +114,7 @@ def compute_shots(clip_id: str) -> int:
                 speed_px_s=speed_px,
                 speed_kmh=speed_kmh,
                 player=hit.player,
+                player_id=hit.player_id,
                 confidence=round(conf, 3),
             )
         )

@@ -1271,6 +1271,37 @@ h2.section-title {
   padding-top: 8px;
   border-top: 1px solid var(--hairline);
 }
+.pid-row {
+  display: grid;
+  grid-template-columns: 44px 44px 40px 40px 52px 1fr;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 0;
+  font-size: 12px;
+  color: var(--text-2);
+  border-top: 1px solid var(--hairline);
+}
+.pid-row.pid-head {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--dim-2);
+  border-top: none;
+  padding-bottom: 2px;
+}
+.pid-row .pid-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.pid-row .pid-strokes {
+  font-size: 11px;
+  color: var(--dim-1);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* rail: court */
 .court-head {
