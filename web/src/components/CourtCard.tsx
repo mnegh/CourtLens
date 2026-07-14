@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   api,
   CalibrationData,
@@ -25,6 +25,7 @@ export default function CourtCard({
   stats,
   players,
   currentFrame,
+  refresh = 0,
 }: {
   clipId: string;
   spec: CourtSpec | null;
@@ -33,11 +34,15 @@ export default function CourtCard({
   stats: ClipStats | null;
   players: PlayersData | null;
   currentFrame: number;
+  refresh?: number;
 }) {
   const [tab, setTab] = useState<"bounces" | "heat">("bounces");
   const [blind, setBlind] = useState(true);
   const [heatOk, setHeatOk] = useState(true);
   const [heatWho, setHeatWho] = useState<string>("all");
+
+  // a finished job may have (re)written the heatmaps — retry and refetch
+  useEffect(() => setHeatOk(true), [refresh, clipId]);
 
   const bounces = events.filter(
     (e) => e.type === "floor_bounce" && e.court_x != null && e.court_y != null,
@@ -198,9 +203,13 @@ export default function CourtCard({
         <>
           {heatOk ? (
             <img
-              key={heatWho}
+              key={`${heatWho}-${refresh}`}
               className="heatmap-img"
-              src={api.heatmapUrl(clipId, heatWho === "all" ? undefined : heatWho)}
+              src={api.heatmapUrl(
+                clipId,
+                heatWho === "all" ? undefined : heatWho,
+                refresh,
+              )}
               alt="Footwork heatmap"
               onError={() => setHeatOk(false)}
             />

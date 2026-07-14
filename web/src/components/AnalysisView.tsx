@@ -411,6 +411,10 @@ export default function AnalysisView({
   const [cal, setCal] = useState<CalibrationData | null>(null);
   const [rallyCount, setRallyCount] = useState<number | null>(null);
   const [fxOk, setFxOk] = useState(false);
+  // Last-Modified of render_fx.mp4: cache-buster + remount key, so a
+  // re-render actually replaces the old (browser-cached) video
+  const [fxVer, setFxVer] = useState("");
+  const [artVer, setArtVer] = useState(0);
   const [videoTab, setVideoTab] = useState<"rendered" | "original">("rendered");
   const [frame, setFrame] = useState(0);
   const [debug, setDebug] = useState(false);
@@ -443,7 +447,12 @@ export default function AnalysisView({
   }, [clip.id]);
 
   useEffect(() => {
-    if (!busy) reload();
+    if (!busy) {
+      reload();
+      // artifact files (heatmaps etc.) may have been rewritten — bump the
+      // cache-buster their URLs carry
+      setArtVer((v) => v + 1);
+    }
   }, [busy, reload]);
 
   useEffect(() => {
@@ -456,7 +465,10 @@ export default function AnalysisView({
       signal: ctrl.signal,
     })
       .then((r) => {
-        if (alive) setFxOk(r.ok);
+        if (alive) {
+          setFxOk(r.ok);
+          setFxVer(r.headers.get("last-modified") ?? "");
+        }
         ctrl.abort();
       })
       .catch(() => alive && setFxOk(false));
@@ -563,11 +575,11 @@ export default function AnalysisView({
             ) : (
               <>
                 <video
-                  key={`${clip.id}-${videoTab === "rendered" && fxOk}`}
+                  key={`${clip.id}-${videoTab === "rendered" && fxOk}-${fxVer}`}
                   ref={videoRef}
                   src={
                     videoTab === "rendered" && fxOk
-                      ? api.fxVideoUrl(clip.id)
+                      ? api.fxVideoUrl(clip.id, fxVer)
                       : api.videoUrl(clip.id)
                   }
                   controls
@@ -783,6 +795,7 @@ export default function AnalysisView({
           stats={stats}
           players={players}
           currentFrame={frame}
+          refresh={artVer}
         />
         <QualityNote cal={cal} shots={shots} />
       </div>

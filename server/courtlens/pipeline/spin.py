@@ -35,6 +35,13 @@ K_DRAG = 0.018  # 0.5*rho*Cd*A/m for a padel/tennis ball, 1/m
 SPIN_THRESHOLD = 0.005  # |k_m| below this is "flat"
 MIN_FIT_FRAMES = 8
 MAX_RESIDUAL_PX = 6.0  # mean reprojection error above this -> unknown
+BALL_R = 0.033  # m
+# Hard-anchor weight, px of residual per meter of 3D anchor miss. The
+# bounce homography point is parallax-free (ball ON the ground plane), so
+# anchoring the arc there collapses the monocular depth/speed ambiguity
+# the soft z-prior only dampens; the weight budgets ~15 cm of slop
+# (+-1-frame bounce timing) at the scale of pixel noise.
+W_ANCHOR = 40.0
 
 
 def _simulate(p0: np.ndarray, v0: np.ndarray, k_m: float, n: int, dt: float) -> np.ndarray:
@@ -71,10 +78,30 @@ def fit_shot(
     tvec: np.ndarray,
     p0_guess: np.ndarray,
     v0_guess: np.ndarray,
+    frame_offsets: list | None = None,
+    anchor: dict | None = None,
 ) -> dict | None:
-    """Fit 3D trajectory to Nx2 image points. Returns fit dict or None."""
+    """Fit 3D trajectory to Nx2 image points. Returns fit dict or None.
+
+    frame_offsets: frame index of each observation relative to the first
+    (defaults to consecutive) — keeps the physics timeline honest across
+    tracking dropouts. anchor: optional hard 3D constraint at time t
+    seconds after the first observation:
+      {"kind": "floor", "xy": (x, y), "t": ...}   ball at (x, y, BALL_R)
+      {"kind": "wall", "normal": .., "origin": .., "t": ...}  ball on plane
+    """
     n = len(img_pts)
     dt = 1.0 / fps
+    offs = np.array(
+        frame_offsets if frame_offsets is not None else range(n), dtype=int
+    )
+    n_sim = int(offs.max()) + 1
+    a_frac = a_i0 = 0
+    if anchor is not None:
+        ta = anchor["t"] / dt
+        a_i0 = int(np.floor(ta))
+        a_frac = ta - a_i0
+        n_sim = max(n_sim, a_i0 + 4)  # slack so the floor crossing exists
     k = np.asarray(camera_matrix, dtype=np.float64)
     dist = (
         np.asarray(dist_coeffs, dtype=np.float64)
@@ -86,14 +113,31 @@ def fit_shot(
 
     def residuals(x):
         p0, v0, k_m = x[:3], x[3:6], x[6]
-        pts3 = _simulate(p0, v0, k_m, n, dt)
-        proj, _ = cv2.projectPoints(pts3, rv, tv, k, dist)
+        pts3 = _simulate(p0, v0, k_m, n_sim, dt)
+        proj, _ = cv2.projectPoints(pts3[offs], rv, tv, k, dist)
         r = (proj.reshape(-1, 2) - img_pts).ravel()
         # Soft prior: contact height near racket height. Depth along the view
         # ray trades off against speed almost freely under pixel noise
         # (monocular scale drift); this anchor pins the family down.
         z_prior = 3.0 * (p0[2] - 1.0) / 0.7
-        return np.append(r, z_prior)
+        r = np.append(r, z_prior)
+        if anchor is not None:
+            # Anchoring at the event's time index beat a timing-free
+            # "ground-touch point" variant in the harness: the measured
+            # bounce position comes from the pixel AT that (possibly +-1)
+            # frame, so its position and timing errors are correlated in
+            # exactly the way the fixed-time form absorbs — and it rescues
+            # twice as many otherwise bound-pinned fits (8% vs 15% rejects).
+            pa = (1 - a_frac) * pts3[a_i0] + a_frac * pts3[a_i0 + 1]
+            if anchor["kind"] == "floor":
+                ax, ay = anchor["xy"]
+                miss = pa - np.array([ax, ay, BALL_R])
+                r = np.append(r, W_ANCHOR * miss)
+            else:  # wall: ball on the glass plane (1D constraint)
+                nrm = np.asarray(anchor["normal"], dtype=np.float64)
+                org = np.asarray(anchor["origin"], dtype=np.float64)
+                r = np.append(r, W_ANCHOR * float(nrm @ (pa - org)))
+        return r
 
     # Bounds break the monocular depth/scale drift: the ball must start on
     # the court at racket-plausible height and fly at padel-plausible speeds.
@@ -116,7 +160,8 @@ def fit_shot(
         res.x[3:6] >= hi[3:6] - margin
     ):
         return None
-    err = float(np.sqrt(np.mean(res.fun[:-1].reshape(-1, 2) ** 2)))  # drop prior term
+    # reprojection error over the pixel terms only (prior/anchor excluded)
+    err = float(np.sqrt(np.mean(res.fun[: 2 * n].reshape(-1, 2) ** 2)))
     p0, v0, k_m = res.x[:3], res.x[3:6], float(res.x[6])
     return {
         "residual_px": err,
@@ -127,6 +172,39 @@ def fit_shot(
         "n": n,
         "dt": dt,
     }
+
+
+def _wall_plane(uv, camera_matrix, dist_coeffs, rvec, tvec, spec):
+    """(normal, origin) of the wall quad the image ray hits, or None.
+
+    Mirrors events.ray_hits_wall: a ball in contact with the glass lies ON
+    a known 3D plane, so that plane is a hard anchor for the flight fit.
+    """
+    k = np.asarray(camera_matrix, dtype=np.float64)
+    r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3))
+    cam = -r.T @ np.asarray(tvec, dtype=np.float64).reshape(3)
+    uvn = np.asarray(uv, dtype=np.float64).reshape(1, 1, 2)
+    if dist_coeffs is not None:
+        uvn = cv2.undistortPoints(
+            uvn, k, np.asarray(dist_coeffs, dtype=np.float64), P=k
+        )
+    u, v = uvn.reshape(2)
+    d = r.T @ (np.linalg.inv(k) @ np.array([u, v, 1.0]))
+    for w in spec.wall_planes:
+        n = np.array(w.normal, dtype=np.float64)
+        o = np.array(w.origin, dtype=np.float64)
+        denom = n @ d
+        if abs(denom) < 1e-9:
+            continue
+        t = (n @ (o - cam)) / denom
+        if t <= 0:
+            continue
+        p = cam + t * d
+        along = p[0] if abs(n[0]) < 0.5 else p[1]
+        span = spec.width if abs(n[0]) < 0.5 else spec.length
+        if -0.5 <= along <= span + 0.5 and -0.5 <= p[2] <= w.height + 0.5:
+            return n, o
+    return None
 
 
 def net_clearance(fit: dict, spec) -> float | None:
@@ -195,6 +273,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         return {}
 
     event_frames = sorted(ev.frame for ev in events)
+    by_frame = {ev.frame: ev for ev in events}
     updated = 0
     for i, shot in enumerate(shots):
         # flight window: from just after the hit to the next event (or +40)
@@ -212,6 +291,25 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             continue
         img = np.array([points[f] for f in frames], dtype=np.float64)
 
+        # the flight-terminating event is a hard 3D anchor: a floor bounce
+        # sits ON the ground plane (its homography position is
+        # parallax-free), a wall bounce ON a known glass plane — either
+        # collapses the monocular depth/speed ambiguity (see harness
+        # numbers in scripts/eval_ball_speed.py)
+        anchor = None
+        ev = by_frame.get(nxt)
+        if ev is not None and spec is not None:
+            t_a = (ev.frame - frames[0]) / fps
+            if ev.type == "floor_bounce" and ev.court_x is not None:
+                anchor = {"kind": "floor", "xy": (ev.court_x, ev.court_y),
+                          "t": t_a}
+            elif ev.type == "wall_bounce" and ev.frame < len(points) \
+                    and points[ev.frame] is not None:
+                plane = _wall_plane(points[ev.frame], *pose, spec=spec)
+                if plane is not None:
+                    anchor = {"kind": "wall", "normal": plane[0].tolist(),
+                              "origin": plane[1].tolist(), "t": t_a}
+
         # initial guesses: apparent ground position (z~1m), homography velocity
         ground = mapper.to_court(img[:2])
         p0g = np.array([ground[0, 0], ground[0, 1], 1.0])
@@ -222,7 +320,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 1.0,
             ]
         )
-        fit = fit_shot(img, fps, *pose, p0_guess=p0g, v0_guess=v0g)
+        fit = fit_shot(
+            img, fps, *pose, p0_guess=p0g, v0_guess=v0g,
+            frame_offsets=[f - frames[0] for f in frames],
+            anchor=anchor,
+        )
         if fit is None:
             shot.spin = "unknown"
             shot.spin_confidence = 0.0

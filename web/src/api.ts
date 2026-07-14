@@ -180,7 +180,8 @@ export const api = {
   },
   videoUrl: (id: string) => `/api/clips/${id}/video`,
   trailVideoUrl: (id: string) => `/api/clips/${id}/render/trail`,
-  fxVideoUrl: (id: string) => `/api/clips/${id}/render/fx`,
+  fxVideoUrl: (id: string, v?: string) =>
+    `/api/clips/${id}/render/fx${v ? `?v=${encodeURIComponent(v)}` : ""}`,
   listEvents: (id: string) =>
     fetch(`/api/clips/${id}/events`).then((r) => json<EventData[]>(r)),
   createEvent: (id: string, frame: number, type: string) =>
@@ -209,8 +210,13 @@ export const api = {
     fetch(
       `/api/clips/${id}/score?golden_point=${goldenPoint}&best_of=${bestOf}`,
     ).then((r) => json<ScoreData>(r)),
-  heatmapUrl: (id: string, player?: string) =>
-    `/api/clips/${id}/heatmap${player ? `?player=${player}` : ""}`,
+  heatmapUrl: (id: string, player?: string, v?: number) => {
+    const q = [
+      player && `player=${player}`,
+      v ? `r=${v}` : "",
+    ].filter(Boolean);
+    return `/api/clips/${id}/heatmap${q.length ? `?${q.join("&")}` : ""}`;
+  },
   getPlayers: (id: string) =>
     fetch(`/api/clips/${id}/players`).then((r) =>
       r.status === 404 ? null : json<PlayersData>(r),

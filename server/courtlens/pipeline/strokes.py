@@ -48,6 +48,13 @@ MODEL_PATHS = {
     "padel": WEIGHTS_DIR / "stroke_lgbm_padel.txt",
 }
 CLASSES = {"tennis": STROKE_CLASSES, "padel": PADEL_STROKE_CLASSES}
+# overhead-subtype refinement (train_overheads.py): a confident padel
+# "smash" is re-scored as bandeja / vibora / smash on the same feature
+# rows. Below the gate the honest umbrella label "smash" stays — the
+# bandeja boundary is solid (label AUC 0.89) but vibora is subtler.
+OVERHEAD_MODEL = WEIGHTS_DIR / "overhead_lgbm_padel.txt"
+OVERHEAD_CLASSES = ("bandeja", "vibora", "smash")
+MIN_SUBTYPE_PROB = 0.55
 CROP_MARGIN = 0.35  # fraction of box size added around the player crop
 MIN_PROB = 0.45
 PADEL_CENTERS = (-6, -4, -2, 0, 2, 4, 6)  # hit offsets searched (timing jitter)
@@ -90,6 +97,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     from courtlens.models_ml.pose import PoseEstimator
 
     booster = lgb.Booster(model_file=str(model_path))
+    overhead = (
+        lgb.Booster(model_file=str(OVERHEAD_MODEL))
+        if sport == "padel" and OVERHEAD_MODEL.exists()
+        else None
+    )
     pdata = json.loads(players_file.read_text())
     pframes = {int(k): v for k, v in pdata["frames"].items()}
     stride = pdata.get("stride", 3)
@@ -208,6 +220,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             best_prob = float(stroke_probs[ri, ci])
             label = classes[int(ci)]
             confident = best_prob >= MIN_PROB
+            if confident and label == "smash" and overhead is not None:
+                sub = overhead.predict(np.array(feats)).mean(axis=0)
+                si = int(np.argmax(sub))
+                if float(sub[si]) >= MIN_SUBTYPE_PROB:
+                    label = OVERHEAD_CLASSES[si]
         else:
             feats = [
                 ft
