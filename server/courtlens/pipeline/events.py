@@ -359,14 +359,17 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         pts, track["segments"], track["fps"], mapper, sport, pose,
     )
 
-    # Learned classifier (trained on TrackNet tennis events) takes over
-    # hit/floor typing when its model exists; the pose-based wall test stays
-    # geometric (the classifier has no wall class). Kinematic candidates
-    # remain the fallback.
-    from courtlens.models_ml.event_classifier import EventClassifier
+    # Learned classifier takes over hit/floor typing when its model exists
+    # (per-sport weights: padel clips get the PT100-fine-tuned model); the
+    # pose-based wall test stays geometric (the classifier has no wall
+    # class). Kinematic candidates remain the fallback.
+    from courtlens.models_ml.event_classifier import EventClassifier, model_path_for
 
-    if EventClassifier.available():
-        learned = EventClassifier().scan(pts, track["segments"], track["width"])
+    model_path = model_path_for(sport)
+    if EventClassifier.available(model_path):
+        learned = EventClassifier(model_path).scan(
+            pts, track["segments"], track["width"]
+        )
         walls = [ev for ev in kinematic if ev["type"] == "wall_bounce"]
         merged: list[dict] = list(walls)
         for ev in learned:

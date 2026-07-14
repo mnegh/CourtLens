@@ -3,6 +3,11 @@
 Trained on TrackNet tennis event labels (scripts/train_events.py); scans a
 tracked trajectory and returns hit / floor_bounce events with probabilities.
 Held-out event-level scores (±3 frames): hits F1 0.865, bounces F1 0.878.
+
+Padel clips get a padel-aware model (scripts/train_events_padel.py:
+tennis rows + PT100 wrist-contact hits) — the tennis-only model missed
+~43% of padel hits; cross-match recall 53/60% -> 89/82% at equal
+precision. Tennis clips keep the proven tennis weights.
 """
 
 from pathlib import Path
@@ -13,9 +18,16 @@ from courtlens.config import WEIGHTS_DIR
 from courtlens.models_ml.event_features import window_features
 
 MODEL_PATH = WEIGHTS_DIR / "event_lgbm.txt"
+MODEL_PATH_PADEL = WEIGHTS_DIR / "event_lgbm_padel.txt"
 PROB_THRESHOLD = 0.45
 NMS_WINDOW = 4
 TYPE_MAP = {1: "hit", 2: "floor_bounce"}
+
+
+def model_path_for(sport: str) -> Path:
+    if sport == "padel" and MODEL_PATH_PADEL.exists():
+        return MODEL_PATH_PADEL
+    return MODEL_PATH
 
 
 class EventClassifier:

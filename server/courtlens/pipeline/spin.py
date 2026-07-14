@@ -272,6 +272,15 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         on_progress(1.0)
         return {}
 
+    # Learned lifter for shots with no flight-terminating anchor event:
+    # the unanchored fit rides the monocular depth/speed ambiguity
+    # (harness: median |err| ~28%, 15% rejected at the velocity bounds);
+    # the lifter regresses speed from parallax-decay + camera-geometry
+    # cues and roughly halves that error, including on rejected fits.
+    from courtlens.models_ml.speed_lift import SpeedLifter
+
+    lifter = SpeedLifter() if SpeedLifter.available() else None
+
     event_frames = sorted(ev.frame for ev in events)
     by_frame = {ev.frame: ev for ev in events}
     updated = 0
@@ -320,9 +329,10 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 1.0,
             ]
         )
+        offsets = [f - frames[0] for f in frames]
         fit = fit_shot(
             img, fps, *pose, p0_guess=p0g, v0_guess=v0g,
-            frame_offsets=[f - frames[0] for f in frames],
+            frame_offsets=offsets,
             anchor=anchor,
         )
         if fit is None:
@@ -337,6 +347,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 if spec is not None:
                     shot.net_clearance_m = net_clearance(fit, spec)
             updated += 1
+        if anchor is None and lifter is not None:
+            good_fit = (
+                fit if fit is not None
+                and fit["residual_px"] <= MAX_RESIDUAL_PX else None
+            )
+            lifted = lifter.predict_speed(
+                img, offsets, fps, mapper, pose, good_fit
+            )
+            if lifted is not None:
+                shot.speed_kmh_3d = round(lifted * 3.6, 1)
         on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
 
     with session() as s:
