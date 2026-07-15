@@ -1590,3 +1590,73 @@ h2.section-title {
   border-radius: 8px;
   padding: 8px 12px;
 }
+
+/* shot placement grids (MatchStats) */
+.place-row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.place-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.place-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.place-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  grid-auto-rows: 26px;
+  gap: 2px;
+}
+.place-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text);
+}
+.place-own {
+  font-size: 10px;
+  color: var(--dim-1);
+}
+
+/* copy calibration from a previous clip */
+.calib-copy {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.calib-copy select {
+  flex: 1;
+  min-width: 0;
+  max-width: 260px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-2);
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+}
+.calib-copy button {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-2);
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+}
+.calib-copy button:disabled {
+  opacity: 0.5;
+}

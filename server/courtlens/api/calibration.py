@@ -234,6 +234,70 @@ def auto_calibration(clip_id: str, sport: str = "tennis") -> dict:
     )
 
 
+@router.get("/calibrations")
+def list_calibrations() -> list[dict]:
+    """Calibrated clips, newest first — copy sources for a fixed camera
+    mount (same venue, same phone position across sessions)."""
+    with session() as s:
+        cals = list(s.exec(select(Calibration)))
+        out = []
+        for cal in cals:
+            clip = s.get(Clip, cal.clip_id)
+            if clip is None:
+                continue
+            res = json.loads(cal.result_json)
+            out.append({
+                "clip_id": cal.clip_id,
+                "name": clip.original_name,
+                "sport": cal.sport,
+                "created_at": str(cal.created_at),
+                "width": clip.width,
+                "height": clip.height,
+                "has_pose": bool(res.get("camera_matrix")),
+            })
+    out.sort(key=lambda c: c["created_at"], reverse=True)
+    return out
+
+
+class CopyCalibrationRequest(BaseModel):
+    from_clip_id: str
+    # snap the copied points to this clip's line intersections — absorbs
+    # small mount shifts between sessions
+    refine: bool = True
+
+
+@router.post("/clips/{clip_id}/calibration/copy")
+def copy_calibration(clip_id: str, req: CopyCalibrationRequest) -> dict:
+    """Reuse another clip's calibration (fixed-camera venue assumption).
+
+    Copies the source clip's clicked points (scaled if the resolutions
+    differ), then recalibrates on THIS clip — with snap-refine by default,
+    so a slightly nudged mount still converges onto the real lines.
+    """
+    with session() as s:
+        src = s.exec(
+            select(Calibration).where(Calibration.clip_id == req.from_clip_id)
+        ).first()
+        if src is None:
+            raise HTTPException(404, "source clip has no calibration")
+        src_clip = s.get(Clip, req.from_clip_id)
+        dst_clip = s.get(Clip, clip_id)
+        if dst_clip is None:
+            raise HTTPException(404, "clip not found")
+        if not dst_clip.width or not dst_clip.height:
+            raise HTTPException(409, "clip not ingested yet")
+    sx = dst_clip.width / (src_clip.width or dst_clip.width)
+    sy = dst_clip.height / (src_clip.height or dst_clip.height)
+    points = {
+        kid: (round(u * sx, 2), round(v * sy, 2))
+        for kid, (u, v) in json.loads(src.points_json).items()
+    }
+    return create_calibration(
+        clip_id,
+        CalibrationRequest(sport=src.sport, points=points, refine=req.refine),
+    )
+
+
 @router.get("/clips/{clip_id}/calibration")
 def get_calibration(clip_id: str) -> dict:
     with session() as s:

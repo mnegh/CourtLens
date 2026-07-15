@@ -124,6 +124,14 @@ export interface PlayerMovement extends SideMovement {
   avg_speed_kmh: number;
 }
 
+// "depth/lane" landing counts plus own_half + total (see api/stats.py)
+export type PlacementGrid = Record<string, number>;
+
+export interface Placement {
+  sides: Record<string, PlacementGrid>;
+  players: Record<string, PlacementGrid> | null;
+}
+
 export interface ClipStats {
   sport: string;
   shots: SpeedSummary;
@@ -134,6 +142,7 @@ export interface ClipStats {
     SpeedSummary & { strokes?: Record<string, number> }
   > | null;
   bounce_zones: Record<string, number>;
+  placement: Placement | null;
   line_calls: Record<string, number> | null;
   movement: {
     near?: SideMovement;
@@ -163,6 +172,16 @@ export interface RallyScore {
 export interface ScoreData {
   rallies: RallyScore[];
   final: ScoreSnapshot | null;
+}
+
+export interface CalibrationSource {
+  clip_id: string;
+  name: string;
+  sport: string;
+  created_at: string;
+  width: number | null;
+  height: number | null;
+  has_pose: boolean;
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -246,6 +265,14 @@ export const api = {
   autoCalibration: (clipId: string, sport: string) =>
     fetch(`/api/clips/${clipId}/calibration/auto?sport=${sport}`, {
       method: "POST",
+    }).then((r) => json<CalibrationData>(r)),
+  listCalibrations: () =>
+    fetch("/api/calibrations").then((r) => json<CalibrationSource[]>(r)),
+  copyCalibration: (clipId: string, fromClipId: string, refine = true) =>
+    fetch(`/api/clips/${clipId}/calibration/copy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from_clip_id: fromClipId, refine }),
     }).then((r) => json<CalibrationData>(r)),
   getCalibration: (clipId: string) =>
     fetch(`/api/clips/${clipId}/calibration`).then((r) =>

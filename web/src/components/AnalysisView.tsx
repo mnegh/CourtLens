@@ -7,6 +7,7 @@ import {
   CourtSpec,
   EventData,
   Job,
+  PlacementGrid,
   PlayersData,
   ShotData,
   SpeedSummary,
@@ -118,6 +119,53 @@ function speedOf(s: SpeedSummary | undefined) {
   };
 }
 
+const PLACE_DEPTHS = ["short", "mid", "deep"]; // net at top
+const PLACE_LANES = ["left", "center", "right"];
+
+function hexAlpha(hex: string, a: number) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+function PlacementBox({
+  label,
+  grid,
+  color,
+}: {
+  label: string;
+  grid: PlacementGrid;
+  color: string;
+}) {
+  const counts = PLACE_DEPTHS.map((d) =>
+    PLACE_LANES.map((l) => grid[`${d}/${l}`] ?? 0),
+  );
+  const max = Math.max(1, ...counts.flat());
+  return (
+    <div className="place-box">
+      <div className="place-title">
+        <span className="dot" style={{ background: color }} />
+        {label}
+      </div>
+      <div className="place-grid">
+        {counts.flatMap((row, ri) =>
+          row.map((n, ci) => (
+            <div
+              key={`${ri}-${ci}`}
+              className="place-cell num"
+              style={{ background: hexAlpha(color, n ? 0.15 + 0.6 * (n / max) : 0.05) }}
+            >
+              {n || ""}
+            </div>
+          )),
+        )}
+      </div>
+      {(grid.own_half ?? 0) > 0 && (
+        <div className="place-own num">own half: {grid.own_half}</div>
+      )}
+    </div>
+  );
+}
+
 function MatchStats({
   stats,
   shots,
@@ -143,6 +191,13 @@ function MatchStats({
     value: String(stats?.serves.count ?? shots.filter((s) => s.is_serve).length),
     unit: "",
   });
+  const serve = speedOf(stats?.serves);
+  if (serve.max != null)
+    cards.push({
+      label: "MAX SERVE SPEED",
+      value: String(Math.round(serve.max)),
+      unit: "km/h",
+    });
   if (stats?.shots.avg_net_clearance_m != null)
     cards.push({
       label: "AVG NET CLEARANCE",
@@ -275,6 +330,39 @@ function MatchStats({
               </div>
             );
           })}
+        </div>
+      )}
+      {stats?.placement && (
+        <div className="player-split">
+          <div className="head">SHOT PLACEMENT · WHERE EACH SIDE LANDS THE BALL</div>
+          <div className="place-row">
+            {(["near", "far"] as const).map((side) =>
+              stats.placement!.sides[side] ? (
+                <PlacementBox
+                  key={side}
+                  label={side}
+                  grid={stats.placement!.sides[side]}
+                  color={side === "near" ? NEAR_COLOR : FAR_COLOR}
+                />
+              ) : null,
+            )}
+          </div>
+          {stats.placement.players && (
+            <div className="place-row">
+              {Object.entries(stats.placement.players).map(([pid, g]) => (
+                <PlacementBox
+                  key={pid}
+                  label={PLAYER_TAGS[pid] ?? pid}
+                  grid={g}
+                  color={PLAYER_COLORS[pid] ?? "#888"}
+                />
+              ))}
+            </div>
+          )}
+          <div className="court-note">
+            Landing zones on the opponent half — net edge at the top, back of
+            the court at the bottom.
+          </div>
         </div>
       )}
       {!stats && (

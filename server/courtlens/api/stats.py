@@ -8,7 +8,7 @@ from sqlmodel import select
 from courtlens.config import clip_dir
 from courtlens.court.spec import get_spec
 from courtlens.db import session
-from courtlens.db.models import Calibration, Event, Shot
+from courtlens.db.models import Calibration, Clip, Event, Shot
 
 router = APIRouter(prefix="/api", tags=["stats"])
 
@@ -24,6 +24,51 @@ def _zone(spec, x: float, y: float) -> dict:
     depth = ZONE_DEPTHS[min(int(dist_from_net / third), 2)]
     lane = ZONE_LANES[min(max(int(x / (spec.width / 3)), 0), 2)]
     return {"half": half, "depth": depth, "lane": lane}
+
+
+MAX_BOUNCE_GAP_S = 3.0  # a bounce further than this after the hit isn't its landing
+
+
+def _placement(events: list[Event], spec, fps: float) -> dict | None:
+    """Per-hitter landing grid from each shot's FIRST floor bounce.
+
+    Walks events in frame order: a floor bounce is attributed to the most
+    recent hit (one landing per shot — later bounces of the same flight are
+    the ball dying, not placement). Keys: "depth/lane" via _zone, on
+    whichever half the ball landed; "own_half" counts landings on the
+    hitter's own side (faults, net clips, padel back-glass returns).
+    """
+    sides: dict[str, dict] = {}
+    players: dict[str, dict] = {}
+    last_hit: Event | None = None
+    consumed = True
+    for ev in sorted(events, key=lambda e: e.frame):
+        if ev.type == "hit":
+            last_hit = ev
+            consumed = False
+            continue
+        if ev.type != "floor_bounce" or consumed or last_hit is None:
+            continue
+        if ev.court_x is None or last_hit.player is None:
+            continue
+        if (ev.frame - last_hit.frame) / fps > MAX_BOUNCE_GAP_S:
+            continue
+        consumed = True
+        z = _zone(spec, ev.court_x, ev.court_y)
+        own = z["half"] == last_hit.player
+        key = "own_half" if own else f"{z['depth']}/{z['lane']}"
+        for store, who in (
+            (sides, last_hit.player),
+            (players, last_hit.player_id),
+        ):
+            if who is None:
+                continue
+            d = store.setdefault(who, {"total": 0})
+            d[key] = d.get(key, 0) + 1
+            d["total"] += 1
+    if not sides:
+        return None
+    return {"sides": sides, "players": players or None}
 
 
 def _speed_summary(shots: list[Shot]) -> dict:
@@ -49,16 +94,12 @@ def clip_stats(clip_id: str) -> dict:
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
-        bounces = list(
-            s.exec(
-                select(Event).where(
-                    Event.clip_id == clip_id, Event.type == "floor_bounce"
-                )
-            )
-        )
+        events = list(s.exec(select(Event).where(Event.clip_id == clip_id)))
+        clip = s.get(Clip, clip_id)
     if cal is None:
         raise HTTPException(409, "calibrate the clip first")
     spec = get_spec(cal.sport)
+    bounces = [ev for ev in events if ev.type == "floor_bounce"]
 
     zones: dict[str, int] = {}
     out_calls = {"in": 0, "alley": 0, "out": 0}
@@ -114,6 +155,7 @@ def clip_stats(clip_id: str) -> dict:
         "by_player": by_player,
         "by_player_id": by_player_id,
         "bounce_zones": zones,
+        "placement": _placement(events, spec, clip.fps or 30.0),
         "line_calls": out_calls if spec.sport == "tennis" else None,
         "movement": movement,
     }

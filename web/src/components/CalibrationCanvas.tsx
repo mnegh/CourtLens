@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, CalibrationData, Clip, CourtSpec } from "../api";
+import { api, CalibrationData, CalibrationSource, Clip, CourtSpec } from "../api";
 import Minimap from "./Minimap";
 
 type Points = Record<string, [number, number]>;
@@ -37,8 +37,17 @@ export default function CalibrationCanvas({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [hover, setHover] = useState<Hover | null>(null);
+  const [sources, setSources] = useState<CalibrationSource[]>([]);
+  const [copyFrom, setCopyFrom] = useState<string>("");
   const dragging = useRef<string | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+
+  useEffect(() => {
+    api
+      .listCalibrations()
+      .then((cs) => setSources(cs.filter((c) => c.clip_id !== clip.id)))
+      .catch(() => setSources([]));
+  }, [clip.id]);
 
   useEffect(() => {
     api.getCalibration(clip.id).then((cal) => {
@@ -279,6 +288,42 @@ export default function CalibrationCanvas({
           />{" "}
           snap clicks to line intersections
         </label>
+        {sources.length > 0 && (
+          <div className="calib-copy">
+            <select
+              value={copyFrom}
+              onChange={(e) => setCopyFrom(e.target.value)}
+            >
+              <option value="">Same camera as…</option>
+              {sources.map((c) => (
+                <option key={c.clip_id} value={c.clip_id}>
+                  {c.name} ({c.sport}
+                  {c.has_pose ? ", 3D" : ""})
+                </option>
+              ))}
+            </select>
+            <button
+              disabled={!copyFrom || busy}
+              onClick={async () => {
+                setBusy(true);
+                setError(null);
+                try {
+                  const cal = await api.copyCalibration(clip.id, copyFrom, refine);
+                  setSport(cal.sport);
+                  setResult(cal);
+                  setPoints(cal.points);
+                  onCalibrated?.(cal);
+                } catch (e) {
+                  setError(String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Copy calibration
+            </button>
+          </div>
+        )}
         <div className="calib-actions">
           {(
             <button

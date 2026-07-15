@@ -75,7 +75,7 @@ class Shot(SQLModel, table=True):
     spin_confidence: float | None = None
     # Analytics
     net_clearance_m: float | None = None  # min height over the sagged tape (3D fit)
-    is_serve: bool = False  # first hit of its rally
+    is_serve: bool = False  # rally-opening hit struck from serve depth
     player: str | None = None  # near | far (inherited from the hit event)
     player_id: str | None = None  # near_a/... identity (from the hit event)
     stroke: str | None = None  # forehand | backhand | volley | serve | unknown

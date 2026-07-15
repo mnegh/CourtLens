@@ -49,6 +49,10 @@ class CourtSpec:
     wall_planes: list[WallPlane] = field(default_factory=list)
     net_height_post: float = 0.92
     net_height_center: float = 0.88
+    # Minimum distance from the net (m) at which a serve is struck: the
+    # service line in padel (underhand serve from the service box), the
+    # baseline in tennis. Used to gate is_serve on the hit position.
+    serve_min_from_net: float = 0.0
 
     def ground_keys(self) -> list[str]:
         return [k for k, kp in self.keypoints.items() if kp.xyz[2] == 0.0]
@@ -141,6 +145,7 @@ def _padel() -> CourtSpec:
         wall_planes=walls,
         net_height_post=0.92,
         net_height_center=0.88,
+        serve_min_from_net=SL,
     )
 
 
@@ -213,6 +218,7 @@ def _tennis() -> CourtSpec:
         wall_planes=[],  # no walls: past the lines is out
         net_height_post=NET_POST_H,
         net_height_center=0.914,
+        serve_min_from_net=NET_Y,  # tennis serves are struck at the baseline
     )
 
 

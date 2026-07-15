@@ -83,3 +83,22 @@ def test_rally_segmentation():
     # last floor bounce near side (y=4) -> near lost -> far suggested
     assert r1["suggested_winner"] == "far"
     assert r2["suggested_winner"] == "near"
+
+
+def test_serve_hits_gated_on_depth():
+    from courtlens.pipeline.rallies import serve_hits
+
+    rallies = [
+        {"start_frame": 0, "end_frame": 200},
+        {"start_frame": 400, "end_frame": 600},
+        {"start_frame": 800, "end_frame": 900},
+    ]
+    hits = [
+        {"frame": 50, "court_y": 1.5},    # behind near service line -> serve
+        {"frame": 450, "court_y": 8.0},   # mid-court: rally opened mid-play
+        {"frame": 850, "court_y": None},  # uncalibrated -> old first-hit rule
+    ]
+    # padel: serve line 6.95 m from the net (net_y=10)
+    assert serve_hits(rallies, hits, 10.0, 6.95) == {50, 850}
+    # no calibration at all -> every rally-opening hit counts
+    assert serve_hits(rallies, hits, 10.0, None) == {50, 450, 850}

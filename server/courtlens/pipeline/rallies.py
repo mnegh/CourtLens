@@ -22,6 +22,35 @@ from courtlens.db.models import Event, Rally
 
 QUIET_GAP_S = 2.0  # no ball & no events for this long ends a rally
 MIN_RALLY_EVENTS = 1
+SERVE_MARGIN_M = 1.0  # slack behind the serve line (position noise, foot room)
+
+
+def serve_hits(
+    rallies: list[dict], hits: list[dict], net_y: float,
+    serve_min_from_net: float | None,
+) -> set[int]:
+    """Frames of hits that open a rally AND were struck from serve depth.
+
+    A rally's first hit is only a serve when the ball at contact sits behind
+    the sport's serve line (padel: service line; tennis: baseline) — a clip
+    that starts mid-rally, or a rally split by a quiet gap, otherwise tags a
+    normal shot as the serve (and its speed pollutes serve stats). Hits
+    without court coords (uncalibrated clip) keep the old first-hit rule.
+    """
+    frames = set()
+    for rd in rallies:
+        first = next(
+            (h for h in hits
+             if rd["start_frame"] <= h["frame"] <= rd["end_frame"]),
+            None,
+        )
+        if first is None:
+            continue
+        if serve_min_from_net is not None and first.get("court_y") is not None:
+            if abs(first["court_y"] - net_y) < serve_min_from_net - SERVE_MARGIN_M:
+                continue  # struck mid-court: rally opened mid-play, no serve
+        frames.add(first["frame"])
+    return frames
 
 
 def segment(
@@ -81,6 +110,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
         ]
     net_y = 10.0
+    serve_min = None
     with session() as s:
         from courtlens.db.models import Calibration
         from courtlens.court.spec import get_spec
@@ -88,7 +118,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         if cal:
-            net_y = get_spec(cal.sport).length / 2
+            spec = get_spec(cal.sport)
+            net_y = spec.length / 2
+            serve_min = spec.serve_min_from_net
     on_progress(0.3)
     new = segment(track["points"], evs, track["fps"], net_y)
 
@@ -117,26 +149,19 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
         s.commit()
 
-    # Serve = first hit of each rally (tag the corresponding shots)
+    # Serve = first hit of each rally struck from serve depth
     from courtlens.db.models import Shot
 
     with session() as s:
         hits = [
-            ev.frame
+            {"frame": ev.frame, "court_y": ev.court_y}
             for ev in s.exec(
                 select(Event).where(
                     Event.clip_id == clip_id, Event.type == "hit"
                 ).order_by(Event.frame)
             )
         ]
-        serve_frames = set()
-        for rd in new:
-            first = next(
-                (f for f in hits if rd["start_frame"] <= f <= rd["end_frame"]),
-                None,
-            )
-            if first is not None:
-                serve_frames.add(first)
+        serve_frames = serve_hits(new, hits, net_y, serve_min)
         for shot in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
             shot.is_serve = shot.hit_frame in serve_frames
             s.add(shot)
