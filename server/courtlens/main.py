@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from courtlens.api import calibration, clips, events, score, stats
+from courtlens.api import calibration, clips, events, jobs, score, stats
 from courtlens.config import WEB_DIST, ensure_dirs
 from courtlens.db import init_db
 
@@ -19,6 +19,7 @@ app = FastAPI(title="courtlens", lifespan=lifespan)
 app.include_router(clips.router)
 app.include_router(calibration.router)
 app.include_router(events.router)
+app.include_router(jobs.router)
 app.include_router(score.router)
 app.include_router(stats.router)
 

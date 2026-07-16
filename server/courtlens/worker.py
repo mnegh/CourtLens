@@ -15,10 +15,16 @@ from courtlens.db import init_db, session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
 from courtlens.pipeline import (
-    ingest, players, rallies, render_fx, render_trail, spin, strokes, tracking,
+    highlights, ingest, players, rallies, render_fx, render_trail, spin,
+    strokes, tracking,
 )
 
 POLL_INTERVAL_S = 1.0
+CANCEL_CHECK_S = 1.0  # min seconds between cancellation checks
+
+
+class JobCancelled(Exception):
+    pass
 
 
 def _detect_ball(clip_id, on_progress):
@@ -39,6 +45,7 @@ STAGES = {
     "segment_rallies": rallies.run,
     "render_trail": render_trail.run,  # kept for re-render without events
     "render_fx": render_fx.run,
+    "export_highlights": highlights.run,  # user-triggered, not chained
 }
 
 # Stage to auto-enqueue when one finishes.
@@ -116,6 +123,12 @@ def _update_clip(clip_id: str, **fields) -> None:
         s.commit()
 
 
+def _job_cancelled(job_id: str) -> bool:
+    with session() as s:
+        job = s.get(Job, job_id)
+        return job is not None and job.status == "cancelled"
+
+
 def _run_job(job: Job) -> None:
     stage_fn = STAGES.get(job.stage)
     if stage_fn is None:
@@ -123,9 +136,19 @@ def _run_job(job: Job) -> None:
         return
 
     last_written = 0.0
+    last_check = time.monotonic()
 
     def on_progress(p: float) -> None:
-        nonlocal last_written
+        # the progress callback doubles as the cancellation checkpoint: the
+        # API flips the job row to "cancelled" and the stage aborts at its
+        # next progress report (stages report often; model-load stretches
+        # are the only multi-second blind spots)
+        nonlocal last_written, last_check
+        now = time.monotonic()
+        if now - last_check >= CANCEL_CHECK_S:
+            last_check = now
+            if _job_cancelled(job.id):
+                raise JobCancelled()
         if p - last_written >= 0.02 or p >= 1.0:  # throttle DB writes
             last_written = p
             _update_job(job.id, progress=p)
@@ -141,8 +164,19 @@ def _run_job(job: Job) -> None:
             with session() as s:
                 s.add(Job(clip_id=job.clip_id, stage=next_stage))
                 s.commit()
+    except JobCancelled:
+        # status is already "cancelled" (the API set it); the chain stops
+        # here and the clip goes back to usable
+        _update_clip(job.clip_id, status="ready")
+        print(f"[worker] {job.stage} cancelled for clip {job.clip_id}")
     except Exception as e:
         traceback.print_exc()
+        if _job_cancelled(job.id):
+            # a cancel that landed mid-stage can surface as an arbitrary
+            # error (killed subprocess, half-written artifact) — honor it
+            _update_clip(job.clip_id, status="ready")
+            print(f"[worker] {job.stage} cancelled for clip {job.clip_id}")
+            return
         _update_clip(job.clip_id, status="error")
         _update_job(job.id, status="error", error=str(e)[:2000])
 

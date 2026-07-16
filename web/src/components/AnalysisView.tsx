@@ -6,6 +6,7 @@ import {
   ClipStats,
   CourtSpec,
   EventData,
+  HighlightsManifest,
   Job,
   PlacementGrid,
   PlayersData,
@@ -18,6 +19,7 @@ import ScoreRallies from "./ScoreRallies";
 import {
   confTier,
   FAR_COLOR,
+  fmtSeconds,
   fmtTime,
   NEAR_COLOR,
   PLAYER_COLORS,
@@ -531,6 +533,101 @@ function QualityNote({
 
 /* ---------------- main view ---------------- */
 
+/* ---------------- highlights ---------------- */
+
+function HighlightsCard({
+  clipId,
+  jobs,
+  onJobStarted,
+}: {
+  clipId: string;
+  jobs: Job[];
+  onJobStarted: () => void;
+}) {
+  const [manifest, setManifest] = useState<HighlightsManifest | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const exportJob =
+    [...jobs].reverse().find((j) => j.stage === "export_highlights") ?? null;
+  const exporting =
+    exportJob?.status === "pending" || exportJob?.status === "running";
+  const busy = jobs.some(
+    (j) => j.status === "pending" || j.status === "running",
+  );
+
+  // refetch when the export job settles (or on clip switch)
+  useEffect(() => {
+    api
+      .getHighlights(clipId)
+      .then(setManifest)
+      .catch(() => setManifest(null));
+  }, [clipId, exporting]);
+
+  const build = async () => {
+    setError(null);
+    try {
+      await api.buildHighlights(clipId);
+      onJobStarted();
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+    }
+  };
+
+  return (
+    <section className="section section-pad" data-screen-label="Highlights">
+      <div className="court-head">
+        <h2 className="section-title" style={{ flex: 1 }}>
+          HIGHLIGHTS
+        </h2>
+        <button className="btn-small" onClick={build} disabled={busy}>
+          {exporting
+            ? `exporting… ${Math.round((exportJob?.progress ?? 0) * 100)}%`
+            : manifest
+              ? "re-export"
+              : "export"}
+        </button>
+      </div>
+      {error && <div className="card-error"><span className="x">✕</span>{error}</div>}
+      {manifest ? (
+        <div className="hl-list">
+          {manifest.montage && (
+            <a
+              className="hl-row montage"
+              href={api.highlightUrl(clipId, manifest.montage.file)}
+              download
+            >
+              <span className="hl-name">★ Best-rallies montage</span>
+              <span className="hl-meta num">
+                {manifest.montage.rallies.length} rallies
+              </span>
+            </a>
+          )}
+          {manifest.rallies.map((r) => (
+            <a
+              key={r.index}
+              className="hl-row"
+              href={api.highlightUrl(clipId, r.file)}
+              download
+            >
+              <span className="hl-name">Rally {r.index + 1}</span>
+              <span className="hl-meta num">
+                {r.shots} shots · {fmtSeconds(r.duration_s)}
+                {r.top_speed_kmh ? ` · ${Math.round(r.top_speed_kmh)} km/h` : ""}
+              </span>
+            </a>
+          ))}
+        </div>
+      ) : (
+        !exporting && (
+          <div className="panel-empty">
+            Export cuts one MP4 per rally plus a best-rallies montage from
+            the rendered video.
+          </div>
+        )
+      )}
+    </section>
+  );
+}
+
 export default function AnalysisView({
   clip,
   jobs,
@@ -935,6 +1032,7 @@ export default function AnalysisView({
           currentFrame={frame}
           refresh={artVer}
         />
+        <HighlightsCard clipId={clip.id} jobs={jobs} onJobStarted={onJobStarted} />
         <QualityNote cal={cal} shots={shots} />
       </div>
     </div>

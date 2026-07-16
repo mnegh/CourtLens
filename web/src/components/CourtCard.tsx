@@ -40,6 +40,14 @@ export default function CourtCard({
   const [blind, setBlind] = useState(true);
   const [heatOk, setHeatOk] = useState(true);
   const [heatWho, setHeatWho] = useState<string>("all");
+  const [flip, setFlip] = useState(
+    () => localStorage.getItem("courtlens.minimap.flip") === "1",
+  );
+  const toggleFlip = () =>
+    setFlip((f) => {
+      localStorage.setItem("courtlens.minimap.flip", f ? "0" : "1");
+      return !f;
+    });
 
   // a finished job may have (re)written the heatmaps — retry and refetch
   useEffect(() => setHeatOk(true), [refresh, clipId]);
@@ -103,7 +111,7 @@ export default function CourtCard({
         (spec ? (
           <>
             <div className="court-svg-box">
-              <Minimap spec={spec}>
+              <Minimap spec={spec} flip={flip}>
                 {/* net line (the elevated net is filtered from ground lines) */}
                 <line
                   x1={0}
@@ -178,6 +186,7 @@ export default function CourtCard({
                 </>
               )}
               <div className="spacer" />
+              <Toggle small on={flip} onToggle={toggleFlip} label="flip view" />
               {hasBlind && (
                 <Toggle
                   small
@@ -189,7 +198,7 @@ export default function CourtCard({
             </div>
             <div className="court-note num">
               {bounces.length > 0
-                ? `${bounces.length} floor bounce${bounces.length === 1 ? "" : "s"} mapped · camera at bottom edge`
+                ? `${bounces.length} floor bounce${bounces.length === 1 ? "" : "s"} mapped · camera at ${flip ? "top" : "bottom"} edge`
                 : "No located bounces yet — calibrate the clip to map bounces."}
             </div>
           </>

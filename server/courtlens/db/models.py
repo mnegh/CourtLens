@@ -99,7 +99,7 @@ class Job(SQLModel, table=True):
     id: str = Field(default_factory=_id, primary_key=True)
     clip_id: str = Field(index=True, foreign_key="clip.id")
     stage: str  # ingest | detect_ball | ... (pipeline stages)
-    status: str = Field(default="pending", index=True)  # pending | running | done | error
+    status: str = Field(default="pending", index=True)  # pending | running | done | error | cancelled
     progress: float = 0.0  # 0..1
     error: str | None = None
     created_at: datetime = Field(default_factory=_now)

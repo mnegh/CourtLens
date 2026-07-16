@@ -25,56 +25,64 @@ export default function App() {
 
   const open = clips.find((c) => c.id === openId) ?? null;
 
-  // Poll clips + jobs; fast while anything is running, slow when idle.
-  // Jobs are only refetched for clips that might still change (ingesting/
-  // uploaded, or with a pending/running job) — a settled clip's job list
-  // is immutable until the user triggers an action, and every action goes
-  // through bumpPoll() which restarts with one full fetch.
+  // Job progress arrives over SSE (/api/jobs/stream sends per-clip job
+  // lists whenever they change); each message also refreshes the clip list
+  // so status flips ride along. A slow poller is the fallback while the
+  // stream is down (EventSource reconnects on its own). bumpPoll() restarts
+  // everything with a fresh full fetch after user actions.
   useEffect(() => {
     let stop = false;
     let timer: number | undefined;
     let known: Record<string, Job[]> = {};
-    let fetchAll = true;
+    let esLive = false;
+
+    const refreshClips = () =>
+      api.listClips().then((list) => {
+        if (!stop) setClips(list);
+        return list;
+      });
+
+    const es = new EventSource("/api/jobs/stream");
+    es.onopen = () => {
+      esLive = true;
+    };
+    es.onerror = () => {
+      esLive = false;
+    };
+    es.onmessage = (m) => {
+      if (stop) return;
+      const delta = JSON.parse(m.data) as Record<string, Job[]>;
+      known = { ...known };
+      for (const [id, js] of Object.entries(delta)) {
+        if (js.length === 0) delete known[id];
+        else known[id] = js;
+      }
+      setJobsByClip(known);
+      refreshClips().catch(() => {});
+    };
+
     const tick = async () => {
       if (stop) return;
       try {
-        const list = await api.listClips();
-        if (stop) return;
-        setClips(list);
-        const wanted = list.filter(
-          (c) =>
-            fetchAll ||
-            c.status === "ingesting" ||
-            c.status === "uploaded" ||
-            !(c.id in known) ||
-            known[c.id].some(
-              (j) => j.status === "pending" || j.status === "running",
-            ),
-        );
-        fetchAll = false;
-        const entries = await Promise.all(
-          wanted.map(async (c) => [c.id, await api.clipJobs(c.id)] as const),
-        );
-        if (stop) return;
-        const ids = new Set(list.map((c) => c.id));
-        known = Object.fromEntries(
-          Object.entries(known).filter(([id]) => ids.has(id)),
-        );
-        for (const [id, js] of entries) known[id] = js;
-        setJobsByClip(known);
-        const busy =
-          list.some((c) => c.status === "ingesting" || c.status === "uploaded") ||
-          Object.values(known).some((js) =>
-            js.some((j) => j.status === "pending" || j.status === "running"),
+        if (!esLive) {
+          const list = await refreshClips();
+          const entries = await Promise.all(
+            list.map(async (c) => [c.id, await api.clipJobs(c.id)] as const),
           );
-        timer = window.setTimeout(tick, busy ? 1500 : 8000);
+          if (stop) return;
+          known = Object.fromEntries(entries);
+          setJobsByClip(known);
+        }
       } catch {
-        timer = window.setTimeout(tick, 5000);
+        /* next tick retries */
       }
+      timer = window.setTimeout(tick, 5000);
     };
+    refreshClips().catch(() => {});
     tick();
     return () => {
       stop = true;
+      es.close();
       window.clearTimeout(timer);
     };
   }, [pollNonce]);
@@ -113,6 +121,11 @@ export default function App() {
 
   const handleAnalyze = async (id: string) => {
     await api.analyze(id);
+    bumpPoll();
+  };
+
+  const handleCancel = async (id: string) => {
+    await api.cancelJobs(id);
     bumpPoll();
   };
 
@@ -169,6 +182,7 @@ export default function App() {
           }}
           onDelete={handleDelete}
           onAnalyze={handleAnalyze}
+          onCancel={handleCancel}
           onUpload={handleUpload}
         />
       ) : (

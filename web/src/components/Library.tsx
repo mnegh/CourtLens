@@ -40,12 +40,14 @@ function ClipCard({
   onOpen,
   onDelete,
   onAnalyze,
+  onCancel,
 }: {
   clip: Clip;
   jobs: Job[];
   onOpen: () => void;
   onDelete: () => void;
   onAnalyze: () => void;
+  onCancel: () => void;
 }) {
   const [stagesOpen, setStagesOpen] = useState(false);
   const [thumbOk, setThumbOk] = useState(true);
@@ -152,6 +154,16 @@ function ClipCard({
               >
                 {stagesOpen ? "hide stages ▴" : "show stages ▾"}
               </button>
+              <button
+                className="pipeline-toggle cancel"
+                title="Cancel the remaining pipeline stages"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCancel();
+                }}
+              >
+                cancel ✕
+              </button>
             </div>
             {stagesOpen && (
               <div className="pipeline-stages">
@@ -239,6 +251,7 @@ export default function Library({
   onOpen,
   onDelete,
   onAnalyze,
+  onCancel,
   onUpload,
 }: {
   clips: Clip[];
@@ -247,6 +260,7 @@ export default function Library({
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
   onAnalyze: (id: string) => void;
+  onCancel: (id: string) => void;
   onUpload: (files: FileList | null) => void | Promise<void>;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
@@ -337,6 +351,7 @@ export default function Library({
             onOpen={() => onOpen(c.id)}
             onDelete={() => onDelete(c.id)}
             onAnalyze={() => onAnalyze(c.id)}
+            onCancel={() => onCancel(c.id)}
           />
         ))}
       </div>

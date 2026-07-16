@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.db import session
-from courtlens.db.models import Clip, Job
+from courtlens.db.models import Clip, Job, Rally
 
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
@@ -146,6 +147,78 @@ def get_players(clip_id: str) -> dict:
             for fid, persons in art["frames"].items()
         },
     }
+
+
+HIGHLIGHT_FILE_RE = re.compile(r"^(rally_\d+|montage)\.mp4$")
+
+
+@router.post("/{clip_id}/highlights", status_code=202)
+def build_highlights(clip_id: str) -> Job:
+    """Enqueue per-rally highlight cuts + montage (export_highlights)."""
+    with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        if not s.exec(select(Rally).where(Rally.clip_id == clip_id)).first():
+            raise HTTPException(409, "no rallies yet — run analysis first")
+        active = s.exec(
+            select(Job).where(
+                Job.clip_id == clip_id,
+                Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
+            )
+        ).first()
+        if active:
+            raise HTTPException(409, f"job {active.stage} already {active.status}")
+        job = Job(clip_id=clip_id, stage="export_highlights")
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        return job
+
+
+@router.get("/{clip_id}/highlights")
+def list_highlights(clip_id: str) -> dict:
+    """Manifest of exported highlight files (404 until exported)."""
+    path = clip_dir(clip_id) / "highlights" / "manifest.json"
+    if not path.exists():
+        raise HTTPException(404, "highlights not exported yet")
+    return json.loads(path.read_text())
+
+
+@router.get("/{clip_id}/highlights/{name}")
+def get_highlight(clip_id: str, name: str) -> FileResponse:
+    if not HIGHLIGHT_FILE_RE.match(name):
+        raise HTTPException(422, "invalid highlight name")
+    path = clip_dir(clip_id) / "highlights" / name
+    if not path.exists():
+        raise HTTPException(404, "highlight not found")
+    return FileResponse(path, media_type="video/mp4", filename=name)
+
+
+@router.post("/{clip_id}/jobs/cancel")
+def cancel_jobs(clip_id: str) -> dict:
+    """Cancel the clip's pending and running jobs. Pending jobs die
+    immediately; a running job aborts at its next progress checkpoint."""
+    with session() as s:
+        jobs = list(
+            s.exec(
+                select(Job).where(
+                    Job.clip_id == clip_id,
+                    Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
+                )
+            )
+        )
+        was_running = any(j.status == "running" for j in jobs)
+        for job in jobs:
+            job.status = "cancelled"
+            s.add(job)
+        clip = s.get(Clip, clip_id)
+        if clip is not None and not was_running:
+            # nothing running: the worker won't touch the clip, restore it now
+            clip.status = "ready"
+            s.add(clip)
+        s.commit()
+        return {"cancelled": len(jobs)}
 
 
 @router.get("/{clip_id}/jobs")

@@ -381,6 +381,9 @@ input {
 .pipeline-toggle:hover {
   color: var(--accent);
 }
+.pipeline-toggle.cancel:hover {
+  color: #ff5a5a;
+}
 .pipeline-stages {
   margin-top: 8px;
   display: flex;
@@ -1659,4 +1662,55 @@ h2.section-title {
 }
 .calib-copy button:disabled {
   opacity: 0.5;
+}
+
+/* ---------------- highlights card ---------------- */
+.btn-small {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.btn-small:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.btn-small:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.hl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+.hl-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  text-decoration: none;
+  color: var(--fg);
+  font-size: 12.5px;
+}
+.hl-row:hover {
+  border-color: var(--accent);
+}
+.hl-row.montage {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.hl-name {
+  flex: 1;
+  font-weight: 600;
+}
+.hl-meta {
+  color: var(--muted);
+  font-size: 11.5px;
 }

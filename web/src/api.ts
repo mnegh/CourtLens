@@ -184,6 +184,23 @@ export interface CalibrationSource {
   has_pose: boolean;
 }
 
+export interface HighlightRally {
+  index: number;
+  file: string;
+  start_frame: number;
+  end_frame: number;
+  duration_s: number;
+  shots: number;
+  top_speed_kmh: number | null;
+  winner: string | null;
+}
+
+export interface HighlightsManifest {
+  source: string;
+  rallies: HighlightRally[];
+  montage: { file: string; rallies: number[] } | null;
+}
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
@@ -256,6 +273,20 @@ export const api = {
     fetch(`/api/clips/${id}/analyze`, { method: "POST" }).then((r) =>
       json<Job>(r),
     ),
+  cancelJobs: (id: string) =>
+    fetch(`/api/clips/${id}/jobs/cancel`, { method: "POST" }).then((r) =>
+      json<{ cancelled: number }>(r),
+    ),
+  buildHighlights: (id: string) =>
+    fetch(`/api/clips/${id}/highlights`, { method: "POST" }).then((r) =>
+      json<Job>(r),
+    ),
+  getHighlights: (id: string) =>
+    fetch(`/api/clips/${id}/highlights`).then((r) =>
+      r.status === 404 ? null : json<HighlightsManifest>(r),
+    ),
+  highlightUrl: (id: string, file: string) =>
+    `/api/clips/${id}/highlights/${file}`,
   getTrack: (id: string) =>
     fetch(`/api/clips/${id}/track`).then((r) =>
       r.status === 404 ? null : json<TrackData>(r),

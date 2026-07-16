@@ -7,16 +7,20 @@ export const MINIMAP_PAD = 2.0; // meters of out-of-court margin shown
  *  keypoint (calibration guide); `children` render in court coordinates.
  *  Drawn with the camera side (y=0) at the BOTTOM: court coords are
  *  right-handed (x = camera's right) while screens are y-down, so rendering
- *  y downward would mirror the court left/right vs the video. */
+ *  y downward would mirror the court left/right vs the video. `flip` shows
+ *  the far-end view instead (camera side at the top, x reversed — a 180°
+ *  turn, not a mirror). */
 export default function Minimap({
   spec,
   pad = MINIMAP_PAD,
+  flip = false,
   highlightKeypoint,
   onClickPoint,
   children,
 }: {
   spec: CourtSpec;
   pad?: number;
+  flip?: boolean;
   highlightKeypoint?: string;
   onClickPoint?: (x: number, y: number) => void;
   children?: React.ReactNode;
@@ -30,12 +34,14 @@ export default function Minimap({
         onClickPoint
           ? (e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              const x =
-                -pad + ((e.clientX - r.left) / r.width) * (spec.width + 2 * pad);
-              const y =
-                spec.length +
-                pad -
-                ((e.clientY - r.top) / r.height) * (spec.length + 2 * pad);
+              const fx = (e.clientX - r.left) / r.width;
+              const fy = (e.clientY - r.top) / r.height;
+              const x = flip
+                ? spec.width + pad - fx * (spec.width + 2 * pad)
+                : -pad + fx * (spec.width + 2 * pad);
+              const y = flip
+                ? -pad + fy * (spec.length + 2 * pad)
+                : spec.length + pad - fy * (spec.length + 2 * pad);
               onClickPoint(x, y);
             }
           : undefined
@@ -48,7 +54,13 @@ export default function Minimap({
         height={spec.length + 2 * pad}
         className="minimap-surround"
       />
-      <g transform={`translate(0 ${spec.length}) scale(1 -1)`}>
+      <g
+        transform={
+          flip
+            ? `translate(${spec.width} 0) scale(-1 1)`
+            : `translate(0 ${spec.length}) scale(1 -1)`
+        }
+      >
         <rect
           x={0}
           y={0}
