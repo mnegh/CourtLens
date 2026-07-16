@@ -13,11 +13,13 @@ frame-to-frame matching of detections within each side (handles up to two
 players per side, i.e. padel doubles and tennis singles alike).
 
 Each kept detection also carries a persistent player id ("pid": near_a,
-near_b, far_a, far_b): filtered tracks are chained into at most two
-identities per side (a track fragment reattaches to the identity whose
-last position is nearest once it has ended). stats.players holds per-pid
-distance / average speed, and a per-pid footwork heatmap is rendered next
-to the combined one (heatmap_<pid>.png).
+near_b, far_a, far_b): filtered tracks are clustered into at most four
+persons by appearance (torso/legs color histograms, appearance.py) plus
+position/time continuity, so identities survive end changes and teammate
+crossings. The pid prefix is the side the person FIRST appeared on, not
+their current side. stats.players holds per-pid distance / average speed
+and mean appearance, and a per-pid footwork heatmap is rendered next to
+the combined one (heatmap_<pid>.png).
 """
 
 import json
@@ -32,6 +34,7 @@ from courtlens.court.calibrate import CourtMapper
 from courtlens.court.spec import get_spec
 from courtlens.db import session
 from courtlens.db.models import Calibration
+from courtlens.pipeline import appearance
 
 STRIDE = 3  # detect every 3rd frame
 BATCH = 8
@@ -127,6 +130,49 @@ def _build_tracks(frames: dict) -> list[dict]:
     return tracks
 
 
+# positional linking hands a track from player to player during a close
+# encounter (seen on db913: one 724-obs track was the white-shirt player
+# for 700 frames and the black-shirt player after). Tracks are split where
+# the appearance mean of the SPLIT_WIN observations before a point differs
+# from the mean after it by more than SPLIT_CUT AND the change PERSISTS
+# SPLIT_PERSIST samples later — occlusion bursts (the crop swallowing the
+# teammate for a dozen samples) spike just as hard but return to baseline,
+# and were splitting half of FinalF's legitimate tracks before the
+# persistence check existed.
+SPLIT_CUT = 0.34
+SPLIT_WIN = 10
+SPLIT_PERSIST = 15
+
+
+def _win_mean(descs: list, a: int, b: int) -> np.ndarray | None:
+    win = [d for d in descs[max(a, 0):b] if d is not None]
+    if len(win) < SPLIT_WIN // 2:
+        return None
+    return appearance.mean_desc(win)
+
+
+def _split_on_appearance(obs: list, frames: dict) -> list[list]:
+    """Recursively split a track's obs at persistent appearance changes."""
+    descs = [frames[f][pi].get("_desc") for f, pi, _ in obs]
+    cands = []
+    for t in range(SPLIT_WIN, len(obs) - SPLIT_WIN):
+        pre = _win_mean(descs, t - SPLIT_WIN, t)
+        post = _win_mean(descs, t, t + SPLIT_WIN)
+        if pre is None or post is None:
+            continue
+        d = appearance.distance(pre, post)
+        if d > SPLIT_CUT:
+            cands.append((d, t, pre))
+    for _d, t, pre in sorted(cands, reverse=True):
+        later = _win_mean(descs, t + SPLIT_PERSIST,
+                          t + SPLIT_PERSIST + SPLIT_WIN)
+        if later is None or appearance.distance(pre, later) <= SPLIT_CUT:
+            continue  # transient (occlusion), or too close to the end
+        return (_split_on_appearance(obs[:t], frames)
+                + _split_on_appearance(obs[t:], frames))
+    return [obs]
+
+
 def _filter_phantoms(
     frames: dict, net_y: float, fps: float, stride: int
 ) -> dict:
@@ -169,42 +215,186 @@ def _filter_phantoms(
     return out
 
 
+# fragment merging thresholds (see _assign_identities; distances from
+# pipeline/appearance.py). Same-person fragments measure ~0.04-0.08 on real
+# footage, similar-kit opponents ~0.10-0.15, distinct kits 0.25+.
+GAP_CUT = 0.22       # max appearance distance to link two fragments
+GAP_MARGIN = 0.04    # appearance decisions must win by this margin
+RIVAL_MIN_OBS = 20   # smaller clusters have too noisy a mean to testify
+ATTACH_VETO = 0.30   # positional attach blocked above this distance
+
+
 def _assign_identities(frames: dict, net_y: float) -> None:
-    """Tag every kept detection with a persistent per-side player id.
+    """Tag every kept detection with a persistent player id.
 
     Tracks (rebuilt on the filtered frames) fragment whenever a player is
-    missed for MAX_GAP_SAMPLES; fragments are chained into at most
-    MAX_SIDE_PLAYERS identities per side. A fragment may only join an
-    identity whose observation frames it does not share — two detections in
-    one frame are two people, so per-frame pid uniqueness holds by
-    construction. A track concurrent with both identities is a third entity
-    on that side (typically a filter-leaked spectator interleaving with the
-    real players) and gets no pid. Identities are named in order of first
-    appearance: near_a, near_b, far_a, far_b.
+    missed for MAX_GAP_SAMPLES, and are additionally split at sustained
+    appearance changepoints (_split_on_appearance) — positional linking
+    can hand a track between players mid-flight. _build_tracks already
+    bridges every gap where position is still informative, so fragments
+    are linked into persons by appearance, with a cannot-link on shared
+    frames (concurrent
+    detections are two people — per-frame pid uniqueness holds by
+    construction). Two stages:
+
+    1. Core formation: agglomerative merging, cheapest pair first, below
+       GAP_CUT, with a competitor margin — joining a and b requires that no
+       sizable cluster PROVABLY distinct from a (they overlap in time)
+       explains b almost as well, and vice versa. Conservative on purpose:
+       a wrong core merge poisons the cannot-link constraint and splinters
+       everything it touches (seen on FinalF before the margin existed).
+    2. Attach: the largest clusters per starting side become the players,
+       and every leftover fragment attaches to a player. Appearance-
+       confident attaches go first: the fragment's nearest core by
+       appearance, provided it is frame-disjoint and leads the runner-up
+       core by GAP_MARGIN — a concurrent same-kit teammate is a runner-up
+       within the margin, which correctly defers the call. Everything
+       else attaches by positional continuity (nearest person observation
+       around the fragment's start, like the old per-side chaining) with
+       appearance only as a veto (ATTACH_VETO). A wrong attach mislabels
+       one fragment but cannot poison the cores — their descriptors stay
+       frozen.
+
+    Persons are named by the side they FIRST appear on, in order of first
+    appearance (near_a, near_b, far_a, far_b) — pid prefixes mean starting
+    side, and follow the person across an end change. Unattachable
+    leftovers (filter-leaked spectators, descriptor-less slivers) get no
+    pid. Identically-dressed teammates that cross during a simultaneous
+    track break remain genuinely undecidable; appearance keeps them apart
+    from everyone else but cannot order them.
     """
-    slots: dict[str, list[dict]] = {"near": [], "far": []}
-    for t in sorted(_build_tracks(frames), key=lambda t: t["obs"][0][0]):
-        ys = [xy[1] for _, _, xy in t["obs"]]
-        side = "near" if float(np.median(ys)) < net_y else "far"
-        t_frames = {f for f, _, _ in t["obs"]}
-        _, _, p0 = t["obs"][0]
+    segments = [
+        seg
+        for t in sorted(_build_tracks(frames), key=lambda t: t["obs"][0][0])
+        for seg in _split_on_appearance(t["obs"], frames)
+    ]
+    if not segments:
+        return
+    n = len(segments)
+    obs = [list(seg) for seg in segments]
+    fsets = [{f for f, _, _ in seg} for seg in segments]
+    descs = []
+    mean = np.full((n, 2 * appearance.BINS), np.nan)
+    for i, seg in enumerate(segments):
+        ds = [frames[f][pi].get("_desc") for f, pi, _ in seg]
+        ds = [d for d in ds if d is not None]
+        descs.append(ds)
+        m = appearance.mean_desc(ds)
+        if m is not None:
+            mean[i] = m
+    dist = appearance.distance_matrix(mean)
+    np.fill_diagonal(dist, np.inf)
+    overlap = np.zeros((n, n), dtype=bool)
+    for i in range(n):
+        for j in range(i + 1, n):
+            overlap[i, j] = overlap[j, i] = bool(fsets[i] & fsets[j])
+    alive = np.ones(n, dtype=bool)
+    sizes = np.array([len(o) for o in obs])
 
-        def d_to(slot):
-            return float(np.hypot(p0[0] - slot["pos"][0], p0[1] - slot["pos"][1]))
+    def refresh_row(i):
+        row = appearance.distance_matrix(np.vstack([mean, mean[i]]))[-1, :n]
+        row[~alive] = np.inf
+        dist[i, :] = row
+        dist[:, i] = row
+        dist[i, i] = np.inf
 
-        compatible = [s for s in slots[side] if not (s["frames"] & t_frames)]
-        if compatible:
-            slot = min(compatible, key=d_to)
-        elif len(slots[side]) < MAX_SIDE_PLAYERS:
-            slot = {"pid": f"{side}_{'ab'[len(slots[side])]}",
-                    "frames": set()}
-            slots[side].append(slot)
+    while True:  # core formation
+        cand = sorted(
+            (dist[i, j], i, j)
+            for i, j in zip(*np.where(~overlap & (dist <= GAP_CUT)))
+            if i < j
+        )
+        merged = False
+        for d, i, j in cand:
+            blocked = False
+            for one, other in ((i, j), (j, i)):
+                rivals = (alive & (sizes >= RIVAL_MIN_OBS)
+                          & overlap[one] & ~overlap[other])
+                rivals[[i, j]] = False
+                if rivals.any() and dist[rivals, other].min() < d + GAP_MARGIN:
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            obs[i] = sorted(obs[i] + obs[j])
+            fsets[i] |= fsets[j]
+            descs[i] += descs[j]
+            sizes[i] += sizes[j]
+            m = appearance.mean_desc(descs[i])
+            mean[i] = m if m is not None else np.nan
+            mean[j] = np.nan
+            alive[j] = False
+            overlap[i] |= overlap[j]
+            overlap[:, i] |= overlap[:, j]
+            overlap[i, i] = False
+            dist[j, :] = np.inf
+            dist[:, j] = np.inf
+            refresh_row(i)
+            merged = True
+            break
+        if not merged:
+            break
+
+    # cores: the largest clusters PER STARTING SIDE (top-4 overall could all
+    # start on one side and leave the other unnamed), a/b ordered by first
+    # appearance
+    live = [int(i) for i in np.where(alive)[0]]
+    by_side: dict[str, list[int]] = {"near": [], "far": []}
+    for i in sorted(live, key=lambda i: -int(sizes[i])):
+        early = [xy[1] for _, _, xy in obs[i][:5]]
+        side = "near" if float(np.median(early)) < net_y else "far"
+        if len(by_side[side]) < MAX_SIDE_PLAYERS:
+            by_side[side].append(i)
+    pid_of: dict[int, str] = {}
+    for side, members in by_side.items():
+        members.sort(key=lambda i: obs[i][0][0])
+        for k, i in enumerate(members):
+            pid_of[i] = f"{side}_{'ab'[k]}"
+
+    named = list(pid_of)
+    persons = {p: {"frames": set(fsets[p]), "obs": list(obs[p])}
+               for p in named}
+
+    def absorb(p, i):
+        persons[p]["frames"] |= fsets[i]
+        persons[p]["obs"] = sorted(persons[p]["obs"] + obs[i])
+        pid_of[i] = pid_of[p]
+
+    # appearance-confident attaches, cheapest first
+    remaining = []
+    for i in sorted((i for i in live if i not in pid_of),
+                    key=lambda i: min((dist[i, p] for p in named),
+                                      default=np.inf)):
+        ranked = sorted((dist[i, p], p) for p in named)
+        best_d, best_p = ranked[0] if ranked else (np.inf, None)
+        lead = ranked[1][0] - best_d if len(ranked) > 1 else np.inf
+        if best_d <= GAP_CUT and lead >= GAP_MARGIN \
+                and not (persons[best_p]["frames"] & fsets[i]):
+            absorb(best_p, i)
         else:
-            continue  # third concurrent entity — not a player identity
-        slot["frames"] |= t_frames
-        slot["pos"] = t["obs"][-1][2]
-        for f, pi, _xy in t["obs"]:
-            frames[f][pi]["pid"] = slot["pid"]
+            remaining.append(i)
+
+    # positional fallback, chronological, appearance as veto only
+    for i in sorted(remaining, key=lambda i: obs[i][0][0]):
+        f0, _, xy0 = obs[i][0]
+        best = None
+        for p in named:
+            if persons[p]["frames"] & fsets[i]:
+                continue
+            if np.isfinite(dist[i, p]) and dist[i, p] > ATTACH_VETO:
+                continue  # provably someone else
+            pobs = persons[p]["obs"]
+            k = min(range(len(pobs)), key=lambda k: abs(pobs[k][0] - f0))
+            _, _, xy = pobs[k]
+            d_pos = float(np.hypot(xy[0] - xy0[0], xy[1] - xy0[1]))
+            if best is None or d_pos < best[0]:
+                best = (d_pos, p)
+        if best is not None:
+            absorb(best[1], i)
+
+    for i, pid in pid_of.items():
+        for f, pi, _xy in obs[i]:
+            frames[f][pi]["pid"] = pid
 
 
 def _player_stats(frames: dict, fps: float, stride: int) -> dict:
@@ -350,6 +540,15 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                     kps[:, 1] += oy
                     p["kps"] = [[round(float(u), 1), round(float(v), 1),
                                  round(float(s), 2)] for u, v, s in kps]
+        # appearance descriptor per kept detection (identity clustering);
+        # stripped from the artifact before serialization
+        for img, kept in batch_kept:
+            for p in kept:
+                k = (np.array(p["kps"], dtype=np.float64)
+                     if p.get("kps") else None)
+                d = appearance.describe(img, p["box"], k)
+                if d is not None:
+                    p["_desc"] = d
         batch_frames, batch_ids = [], []
 
     idx = 0
@@ -379,6 +578,20 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     _assign_identities(frames, spec.length / 2)
     stats = _side_stats(frames, spec.length / 2, fps, STRIDE)
     stats["players"] = _player_stats(frames, fps, STRIDE)
+    # per-pid mean appearance kept in the artifact (enables carrying names
+    # across clips of one session later); raw per-detection descriptors are
+    # in-memory only
+    by_pid_desc: dict[str, list] = {}
+    for v in frames.values():
+        for p in v:
+            d = p.pop("_desc", None)
+            if d is not None and p.get("pid"):
+                by_pid_desc.setdefault(p["pid"], []).append(d)
+    for pid, ds in by_pid_desc.items():
+        if pid in stats["players"]:
+            stats["players"][pid]["appearance"] = [
+                round(float(x), 4) for x in appearance.mean_desc(ds)
+            ]
     artifact = {"stride": STRIDE, "fps": fps,
                 "frames": {str(k): v for k, v in frames.items()},
                 "stats": stats}
