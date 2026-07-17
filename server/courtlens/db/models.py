@@ -76,6 +76,9 @@ class Shot(SQLModel, table=True):
     # Analytics
     net_clearance_m: float | None = None  # min height over the sagged tape (3D fit)
     is_serve: bool = False  # rally-opening hit struck from serve depth
+    # Serve's first bounce landed in the opposite service box (assistive,
+    # never authoritative). None: not a serve / bounce or coords missing.
+    serve_in_box: bool | None = None
     player: str | None = None  # near | far (inherited from the hit event)
     player_id: str | None = None  # near_a/... identity (from the hit event)
     stroke: str | None = None  # forehand | backhand | volley | serve | unknown

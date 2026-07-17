@@ -111,6 +111,8 @@ export interface SpeedSummary {
   avg_kmh_3d?: number;
   max_kmh_3d?: number;
   avg_net_clearance_m?: number;
+  in_box?: number; // serves whose first bounce landed in the service box
+  box_calls?: number; // serves where a box call was possible
 }
 
 export interface SideMovement {

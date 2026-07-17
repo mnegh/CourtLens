@@ -102,3 +102,76 @@ def test_serve_hits_gated_on_depth():
     assert serve_hits(rallies, hits, 10.0, 6.95) == {50, 850}
     # no calibration at all -> every rally-opening hit counts
     assert serve_hits(rallies, hits, 10.0, None) == {50, 450, 850}
+
+
+def test_serve_depth_prefers_hitter_feet():
+    """Airborne-ball parallax projects a serve contact toward the net; the
+    hitter's feet (ground plane) decide when available."""
+    from courtlens.pipeline.rallies import serve_hits
+
+    rallies = [
+        {"start_frame": 0, "end_frame": 200},
+        {"start_frame": 400, "end_frame": 600},
+    ]
+    hits = [
+        # ball parallaxed to mid-court, but server's feet behind the line
+        {"frame": 50, "court_y": 4.4, "feet_y": 2.2},
+        # ball reads deep (far-side parallax) but hitter stands mid-court
+        {"frame": 450, "court_y": 17.5, "feet_y": 12.5},
+    ]
+    assert serve_hits(rallies, hits, 10.0, 6.95) == {50}
+
+
+def test_hitter_feet_lookup():
+    from courtlens.pipeline.rallies import hitter_feet
+
+    pframes = {
+        9: [
+            {"box": [100, 100, 160, 260], "feet_court": [3.0, 2.5], "pid": "near_a"},
+            {"box": [700, 90, 760, 250], "feet_court": [7.0, 8.9], "pid": "near_b"},
+        ],
+    }
+    points = [None] * 10 + [[130.0, 180.0], None]
+    # pid match wins regardless of ball proximity
+    assert hitter_feet(10, "near_b", "near", pframes, 3, points, 10.0) == [7.0, 8.9]
+    # no pid: nearest-to-ball detection on the attributed side
+    assert hitter_feet(10, None, "near", pframes, 3, points, 10.0) == [3.0, 2.5]
+    # far side has no detections with far feet -> falls through to nearest
+    assert hitter_feet(10, None, "far", pframes, 3, points, 10.0) == [3.0, 2.5]
+    # no players data at all
+    assert hitter_feet(10, "near_a", "near", {}, 3, points, 10.0) is None
+
+
+def test_serve_box_call():
+    """Padel geometry: net at y=10, box depth 6.95, full 10 m width."""
+    from courtlens.pipeline.rallies import serve_box_call
+
+    NET, DEPTH, BOX_X = 10.0, 6.95, (0.0, 10.0)
+    server = [2.5, 2.0]  # near-left box, behind the service line
+
+    def call(events):
+        return serve_box_call(100, server, events, NET, DEPTH, BOX_X)
+
+    bounce = {"frame": 120, "type": "floor_bounce"}
+    ret = {"frame": 150, "type": "hit"}
+    # diagonal, past the net, inside the line -> in
+    assert call([{**bounce, "court_x": 7.5, "court_y": 14.0}, ret]) is True
+    # long: past the far service line -> fault
+    assert call([{**bounce, "court_x": 7.5, "court_y": 17.5}, ret]) is False
+    # server's own side (net fault) -> fault
+    assert call([{**bounce, "court_x": 7.5, "court_y": 8.0}, ret]) is False
+    # wrong half (not diagonal) -> fault
+    assert call([{**bounce, "court_x": 2.0, "court_y": 14.0}, ret]) is False
+    # down the middle: center-line grace -> in
+    assert call([{**bounce, "court_x": 5.2, "court_y": 14.0}, ret]) is True
+    # bounce only AFTER the return was struck -> no call
+    assert call([ret, {"frame": 160, "type": "floor_bounce",
+                       "court_x": 7.5, "court_y": 14.0}]) is None
+    # bounce far too late to be the serve's own (missed hits between) -> no call
+    assert call([{"frame": 180, "type": "floor_bounce",
+                  "court_x": 7.5, "court_y": 14.0},
+                 {"frame": 200, "type": "hit"}]) is None
+    # no bounce at all / unknown server position -> no call
+    assert call([ret]) is None
+    assert serve_box_call(100, None, [{**bounce, "court_x": 7.5,
+                                       "court_y": 14.0}], NET, DEPTH, BOX_X) is None

@@ -57,7 +57,11 @@ OVERHEAD_CLASSES = ("bandeja", "vibora", "smash")
 MIN_SUBTYPE_PROB = 0.55
 CROP_MARGIN = 0.35  # fraction of box size added around the player crop
 MIN_PROB = 0.45
-PADEL_CENTERS = (-6, -4, -2, 0, 2, 4, 6)  # hit offsets searched (timing jitter)
+# hit offsets searched (timing jitter). Measured 2026-07-17 (PROGRESS):
+# even after refine_kink_frame, 12-18% of PT100 hits sit 5-8 frames from
+# wrist contact (p95~6), and 26% of confident real-clip verdicts pick
+# |offset|=6 — do NOT narrow this below +-6.
+PADEL_CENTERS = (-6, -4, -2, 0, 2, 4, 6)
 # below this box height there isn't enough pixel signal for any pose model
 # (ViTPose+ small holds PCK 0.975 down to 45px — see eval_pose_small.py —
 # which unlocked tennis far players; KeypointRCNN needed 80)

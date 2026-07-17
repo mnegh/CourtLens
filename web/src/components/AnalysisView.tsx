@@ -200,6 +200,12 @@ function MatchStats({
       value: String(Math.round(serve.max)),
       unit: "km/h",
     });
+  if (stats?.serves.box_calls)
+    cards.push({
+      label: "SERVES IN BOX",
+      value: `${stats.serves.in_box ?? 0}/${stats.serves.box_calls}`,
+      unit: "",
+    });
   if (stats?.shots.avg_net_clearance_m != null)
     cards.push({
       label: "AVG NET CLEARANCE",

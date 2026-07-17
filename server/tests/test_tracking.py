@@ -114,6 +114,87 @@ def test_static_capture_cut_from_output():
     assert all(s_end <= 55 for _s, s_end in segments)
 
 
+def corner_path(n=60, hit=30, x0=300.0, y0=800.0, v_in=(20.0, -10.0),
+                v_out=(-15.0, -12.0)):
+    """Straight in, sharp corner at `hit` (racket contact), straight out."""
+    pts = []
+    for i in range(n):
+        if i <= hit:
+            pts.append((x0 + v_in[0] * i, y0 + v_in[1] * i))
+        else:
+            cx, cy = x0 + v_in[0] * hit, y0 + v_in[1] * hit
+            pts.append((cx + v_out[0] * (i - hit), cy + v_out[1] * (i - hit)))
+    return pts
+
+
+def test_corner_gap_inpainted_at_vertex():
+    """Occlusion swallowing a racket contact: the fill must reconstruct the
+    corner, not cut it with a straight line."""
+    truth = corner_path()
+    dets: list = [[x, y, 1.0] for x, y in truth]
+    for f in range(28, 32):  # contact at 30 hidden inside the gap
+        dets[f] = None
+    points, segments, accepted, raw = build_track(dets, W, FPS)
+    assert len(segments) == 1
+    for f in range(28, 32):
+        assert not accepted[f]  # fills stay marked as interpolation
+        tx, ty = truth[f]
+        # linear fill would miss the corner frame by ~40px; vertex fill
+        # lands within detection-noise distance
+        assert np.hypot(raw[f][0] - tx, raw[f][1] - ty) < 8
+
+
+def test_corner_gap_inpainted_with_noise():
+    """Same corner recovery with realistic detection noise on the context."""
+    rng = np.random.default_rng(7)
+    truth = corner_path()
+    dets: list = [
+        [x + rng.normal(0, 2), y + rng.normal(0, 2), 1.0] for x, y in truth
+    ]
+    for f in range(28, 32):
+        dets[f] = None
+    _points, _segments, _accepted, raw = build_track(dets, W, FPS)
+    tx, ty = truth[30]  # the corner frame itself
+    assert np.hypot(raw[30][0] - tx, raw[30][1] - ty) < 15
+
+
+def test_smooth_gap_stays_linear():
+    """A gap in smooth ballistic flight must NOT grow a hallucinated corner:
+    the fill stays (near-)linear, i.e. close to the true parabola."""
+    truth = parabola()
+    dets: list = [[x, y, 1.0] for x, y in truth]
+    for f in range(40, 44):
+        dets[f] = None
+    _points, _segments, _accepted, raw = build_track(dets, W, FPS)
+    for f in range(40, 44):
+        tx, ty = truth[f]
+        assert np.hypot(raw[f][0] - tx, raw[f][1] - ty) < 5
+
+
+def test_double_corner_gap_falls_back_to_linear():
+    """Padel wall bounce + strike inside one gap = two corners; a single
+    vertex can't represent it, so the fill must be the plain linear one."""
+    pts = []
+    x, y = 1400.0, 600.0
+    vx, vy = 25.0, 5.0
+    for i in range(60):
+        pts.append((x, y))
+        if i == 25:  # glass rebound
+            vx = -vx
+        if i == 27:  # player strikes the rebound
+            vx, vy = -vx * 0.8, -18.0
+        x, y = x + vx, y + vy
+    dets: list = [[px, py, 1.0] for px, py in pts]
+    for f in range(25, 29):  # both corners (25, 27) hidden in one gap
+        dets[f] = None
+    points, segments, _accepted, raw = build_track(dets, W, FPS)
+    assert len(segments) == 1
+    a, b = np.array(pts[24]), np.array(pts[29])
+    for f in range(25, 29):
+        lin = a + (b - a) * ((f - 24) / 5.0)
+        assert np.hypot(raw[f][0] - lin[0], raw[f][1] - lin[1]) < 1e-6
+
+
 def test_wall_bounce_reversal_survives():
     """A sharp horizontal reversal (side-glass bounce) must stay in the track,
     not be rejected as an outlier."""

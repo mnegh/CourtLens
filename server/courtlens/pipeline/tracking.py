@@ -4,8 +4,9 @@ Pipeline: prediction-gated association over the detector's candidate blobs
 (the tracked trajectory is extrapolated each frame — a steady-state Kalman
 predictor — and the candidate nearest the prediction wins; faint candidates
 below the standalone threshold are accepted only when they land tight on the
-prediction, recovering frames where the ball is barely visible) -> linear
-interpolation of short gaps -> constant-velocity Kalman filter + RTS smoother
+prediction, recovering frames where the ball is barely visible) -> gap
+inpainting (vertex-aware two-segment fill when the gap hides a trajectory
+corner, linear otherwise) -> constant-velocity Kalman filter + RTS smoother
 per segment.
 
 Padel note: direction reversals (wall bounces) are real ball motion. The gate
@@ -40,6 +41,24 @@ MIN_TRACK_FOR_LOW = 2  # accepted points needed before faint recovery kicks in
 
 STATIC_RUN_FRAMES = 8  # consecutive near-motionless detections = distractor
 STATIC_RUN_PX = 2.5  # per-frame displacement below this counts as motionless
+
+# Vertex-aware gap inpainting (occlusion gaps at racket contacts): linear
+# fill cuts the trajectory corner when the ball turns inside the gap, which
+# poisons event kinks, speed fits and stroke ball-features. Per gap, fit
+# constant-velocity lines to a few real points on each side; only when the
+# directions clearly disagree AND the lines meet inside the gap AND both
+# fits + the meeting point are tight does the fill become two segments
+# joined at the reconstructed vertex. Anything else (smooth flight, noisy
+# fits, padel wall+strike double vertices) keeps the linear fill — a
+# hallucinated corner is worse than a cut one. Thresholds in px are at
+# 1920-width scale, like the association gates.
+VERTEX_FIT_PTS = 6  # real points per side for the velocity fit
+VERTEX_MIN_PTS = 3  # fewer than this on either side -> linear
+VERTEX_FIT_SPAN = 10  # side windows reach at most this many frames from the gap
+VERTEX_MIN_TURN_DEG = 25.0  # smaller direction change reads as flight curvature
+VERTEX_MIN_SPEED = 1.5  # px/frame: below this, direction is noise
+VERTEX_MAX_RESID = 8.0  # px RMS: side fit worse than this isn't a line
+VERTEX_MAX_MISS = 15.0  # px: lines that don't nearly meet -> not one vertex
 
 
 def suppress_static_runs(detections: list) -> tuple[list, list]:
@@ -240,18 +259,90 @@ def _cut_static_runs(points: list, segments: list) -> list:
     return new_segments
 
 
-def _interpolate(points: list, segments: list) -> None:
-    """Fill interior gaps (≤ MAX_GAP by construction) linearly, in place."""
+def _fit_velocity(points: list, frames: list) -> tuple[np.ndarray, float]:
+    """Constant-velocity least-squares fit over real points at the given
+    frames. Returns (velocity px/frame, residual RMS px)."""
+    t = np.array(frames, dtype=np.float64)
+    p = np.array([points[f] for f in frames], dtype=np.float64)
+    a_mat = np.stack([np.ones_like(t), t - t.mean()], axis=1)
+    coef, *_ = np.linalg.lstsq(a_mat, p, rcond=None)
+    resid = p - a_mat @ coef
+    rms = float(np.sqrt((resid**2).sum(axis=1).mean()))
+    return coef[1], rms
+
+
+def _vertex_fill(points: list, idx: list, ai: int, bi: int, scale: float) -> dict | None:
+    """Try reconstructing a trajectory corner inside the gap between real
+    frames idx[ai] and idx[bi]. Returns {frame: [x, y]} fills, or None when
+    the evidence doesn't support a single clean vertex (caller fills
+    linearly). See the VERTEX_* constants for the gating rationale."""
+    a, b = idx[ai], idx[bi]
+    left = [f for f in idx[max(0, ai - VERTEX_FIT_PTS + 1): ai + 1]
+            if f > a - VERTEX_FIT_SPAN]
+    right = [f for f in idx[bi: bi + VERTEX_FIT_PTS] if f < b + VERTEX_FIT_SPAN]
+    if len(left) < VERTEX_MIN_PTS or len(right) < VERTEX_MIN_PTS:
+        return None
+    vl, resid_l = _fit_velocity(points, left)
+    vr, resid_r = _fit_velocity(points, right)
+    if max(resid_l, resid_r) > VERTEX_MAX_RESID * scale:
+        return None
+    sl, sr = float(np.linalg.norm(vl)), float(np.linalg.norm(vr))
+    if min(sl, sr) < VERTEX_MIN_SPEED * scale:
+        return None
+    if float(np.dot(vl, vr)) / (sl * sr) > np.cos(np.radians(VERTEX_MIN_TURN_DEG)):
+        return None
+
+    # Anchor each line at the actual measured endpoint (the fit contributes
+    # only the direction) so the fill stays continuous with the real track,
+    # then find the single time where the two lines pass closest.
+    pa = np.asarray(points[a], dtype=np.float64)
+    pb = np.asarray(points[b], dtype=np.float64)
+    c0 = (pa - vl * a) - (pb - vr * b)
+    dv = vl - vr
+    d2 = float(np.dot(dv, dv))
+    if d2 < 1e-9:
+        return None
+    t_star = -float(np.dot(c0, dv)) / d2
+    if not (a + 0.05 < t_star < b - 0.05):
+        # corner isn't inside the gap: at the endpoints linear is already
+        # right; outside entirely means the model doesn't fit this gap
+        return None
+    if float(np.linalg.norm(c0 + dv * t_star)) > VERTEX_MAX_MISS * scale:
+        return None
+
+    vertex = ((pa + vl * (t_star - a)) + (pb + vr * (t_star - b))) / 2.0
+    fills = {}
+    for g in range(a + 1, b):
+        if g <= t_star:
+            t = (g - a) / (t_star - a)
+            fills[g] = pa + (vertex - pa) * t
+        else:
+            t = (g - t_star) / (b - t_star)
+            fills[g] = vertex + (pb - vertex) * t
+    return fills
+
+
+def _interpolate(points: list, segments: list, width: int | None = None) -> None:
+    """Fill interior gaps (≤ MAX_GAP by construction) in place: two-segment
+    vertex fill when the gap clearly hides a trajectory corner (see
+    _vertex_fill), plain linear otherwise."""
+    scale = (width / 1920.0) if width else 1.0
     for s, e in segments:
-        last = None
-        for f in range(s, e + 1):
-            if points[f] is not None:
-                if last is not None and f - last > 1:
-                    a, b = points[last], points[f]
-                    for g in range(last + 1, f):
-                        t = (g - last) / (f - last)
-                        points[g] = a + (b - a) * t
-                last = f
+        idx = [f for f in range(s, e + 1) if points[f] is not None]
+        for ai in range(len(idx) - 1):
+            a, b = idx[ai], idx[ai + 1]
+            if b - a <= 1:
+                continue
+            fills = _vertex_fill(points, idx, ai, ai + 1, scale) if width else None
+            if fills is None:
+                pa = np.asarray(points[a], dtype=np.float64)
+                pb = np.asarray(points[b], dtype=np.float64)
+                fills = {
+                    g: pa + (pb - pa) * ((g - a) / (b - a))
+                    for g in range(a + 1, b)
+                }
+            for g, p in fills.items():
+                points[g] = p
 
 
 def _rts_smooth(points: list, segments: list, fps: float) -> None:
@@ -339,7 +430,7 @@ def build_track(
     points, segments = _associate(_normalize_candidates(detections), width)
     segments = _cut_static_runs(points, segments)
     accepted = [p is not None for p in points]
-    _interpolate(points, segments)
+    _interpolate(points, segments, width)
     raw = [None if p is None else np.array(p, copy=True) for p in points]
     _rts_smooth(points, segments, fps)
     return points, segments, accepted, raw

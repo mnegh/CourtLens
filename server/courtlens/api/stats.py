@@ -121,6 +121,11 @@ def clip_stats(clip_id: str) -> dict:
         zones[key] = zones.get(key, 0) + 1
 
     serves = [sh for sh in shots if sh.is_serve]
+    serve_summary = _speed_summary(serves)
+    box_calls = [sh.serve_in_box for sh in serves if sh.serve_in_box is not None]
+    if box_calls:
+        serve_summary["in_box"] = sum(box_calls)
+        serve_summary["box_calls"] = len(box_calls)
     by_player = {
         side: _speed_summary([sh for sh in shots if sh.player == side])
         for side in ("near", "far")
@@ -151,7 +156,7 @@ def clip_stats(clip_id: str) -> dict:
     return {
         "sport": spec.sport,
         "shots": _speed_summary(shots),
-        "serves": _speed_summary(serves),
+        "serves": serve_summary,
         "by_player": by_player,
         "by_player_id": by_player_id,
         "bounce_zones": zones,

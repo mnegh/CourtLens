@@ -53,6 +53,11 @@ class CourtSpec:
     # service line in padel (underhand serve from the service box), the
     # baseline in tennis. Used to gate is_serve on the hit position.
     serve_min_from_net: float = 0.0
+    # Receiving service box: a legal serve's first bounce lands between the
+    # net and this line, within service_box_x across the width, diagonally
+    # opposite the server. 0 / None = no box call for this sport.
+    service_box_from_net: float = 0.0
+    service_box_x: tuple[float, float] | None = None
 
     def ground_keys(self) -> list[str]:
         return [k for k, kp in self.keypoints.items() if kp.xyz[2] == 0.0]
@@ -146,6 +151,8 @@ def _padel() -> CourtSpec:
         net_height_post=0.92,
         net_height_center=0.88,
         serve_min_from_net=SL,
+        service_box_from_net=SL,
+        service_box_x=(0.0, W),
     )
 
 
@@ -219,6 +226,8 @@ def _tennis() -> CourtSpec:
         net_height_post=NET_POST_H,
         net_height_center=0.914,
         serve_min_from_net=NET_Y,  # tennis serves are struck at the baseline
+        service_box_from_net=SL,
+        service_box_x=(SX_L, SX_R),  # singles sidelines bound the boxes
     )
 
 
