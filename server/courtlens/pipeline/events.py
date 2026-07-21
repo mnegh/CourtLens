@@ -45,6 +45,18 @@ WALL_MARGIN_M = 0.9  # court-coord distance from a wall to call it a wall bounce
 SPEED_JUMP_RATIO = 1.6  # |v| jump that suggests a hit even without reversal
 MERGE_WINDOW = 4  # frames: candidates closer than this are merged
 AUDIO_WINDOW = 3  # frames: audio onset within this of a hit boosts confidence
+# Between-point ball handling (bouncing the ball on the racket, walking it
+# back) is real racket contact and classifies as hits — but it chains
+# adjacent rallies together and inflates shots. In play the same player
+# NEVER hits twice in a row, and a handling touch leaves the ball local,
+# while any real shot sends it flying (fdae886c: consecutive same-pid hit
+# pairs travel median 118 px vs 475 px for real exchanges). Chains of
+# HANDLING_MIN_HITS+ consecutive same-pid hits whose links all stay under
+# HANDLING_TRAVEL_FRAC are dropped, except a final touch that launches
+# the ball (a serve growing out of the handling stretch).
+HANDLING_MAX_GAP_S = 2.5  # links longer than this are separated by rally logic anyway
+HANDLING_TRAVEL_FRAC = 0.13  # of frame width (~250 px at 1920)
+HANDLING_MIN_HITS = 3
 # The frame windows above (V_SMOOTH, REFINE_WINDOW/FIT/GATE, MERGE_WINDOW,
 # AUDIO_WINDOW) are durations tuned on ~30 fps footage — occlusion fills,
 # smoothing spans and merge tolerances are physical-time phenomena, so
@@ -190,12 +202,18 @@ def ray_hits_wall(
     tvec: np.ndarray,
     spec,
     margin: float = 0.35,
-) -> bool:
-    """Does the camera ray through image point uv intersect a wall quad?
+) -> tuple | None:
+    """Wall normal of the wall quad the camera ray through uv intersects,
+    or None. Truthy exactly when a wall is plausible.
 
     A ball in contact with the glass lies ON a known 3D plane, so the ray-plane
     intersection recovers its true position there — immune to the ground-plane
-    parallax that corrupts apparent court positions of airborne balls.
+    parallax that corrupts apparent court positions of airborne balls. The
+    returned normal lets the caller demand kink kinematics that match the
+    wall's orientation: any airborne ball's ray crosses SOME wall plane at a
+    plausible height (its ground projection lands beyond the court, so the
+    inside-court gate below never fires), which made this test alone fire on
+    lob apexes and mid-court volleys (58% of fdae886c events were walls).
     """
     import cv2
 
@@ -239,8 +257,8 @@ def ray_hits_wall(
             continue
         if p_ground is not None and float(n @ (p_ground - o)) > 4.0:
             continue  # apparent ground point too far inside the court
-        return True
-    return False
+        return (float(n[0]), float(n[1]), float(n[2]))
+    return None
 
 
 def detect_candidates(
@@ -296,8 +314,20 @@ def detect_candidates(
 
             is_kink = vy_flip or x_rev or y_rev
 
-            # 1. Wall bounce: kink whose image point lies on a wall quad (3D test)
-            if is_kink and pose is not None and ray_hits_wall(px[i], *pose, spec=spec):
+            # 1. Wall bounce: kink whose image point lies on a wall quad (3D
+            # test) AND whose reversal matches that wall's orientation — a
+            # side glass reverses court x, a back glass reverses court y. A
+            # bare vy flip is an apex / floor-bounce signature, not a wall
+            # (labeled-sample eval 2026-07-21: without this, lob apexes and
+            # arcs whose rays cross a wall plane all fired wall_bounce).
+            wall_n = (
+                ray_hits_wall(px[i], *pose, spec=spec)
+                if is_kink and pose is not None else None
+            )
+            wall_dir_ok = wall_n is not None and (
+                x_rev if abs(wall_n[0]) > 0.5 else y_rev
+            )
+            if wall_dir_ok:
                 cand = {"type": "wall_bounce", "confidence": 0.7}
             # 2. Floor bounce: falling->rising flip with horizontal continuity
             elif vy_flip and x_cont:
@@ -349,6 +379,81 @@ def fuse_audio(
             ev["confidence"] = min(1.0, ev["confidence"] + boost)
 
 
+def drop_handling_touches(
+    events: list[dict], points: list, width: float, fps: float
+) -> tuple[list[dict], int]:
+    """Remove between-point ball-handling events (see HANDLING_* notes).
+
+    A chain of HANDLING_MIN_HITS+ consecutive same-pid hits whose every
+    link keeps the ball local is a player bouncing/carrying the ball, not
+    play. All its hits are dropped — except a final touch that launches
+    the ball into flight (a serve growing out of the handling stretch) —
+    along with the floor/wall bounces between dropped touches (the
+    keepy-up bounces). Attribution gaps break chains, so this only fires
+    where identity evidence is consecutive and solid.
+    """
+    hits = [ev for ev in events if ev["type"] == "hit"]
+    max_travel = HANDLING_TRAVEL_FRAC * width
+    max_gap = int(HANDLING_MAX_GAP_S * fps)
+
+    def travel(a: int, b: int) -> float | None:
+        """Max ball displacement from its position at frame a over (a, b]."""
+        if a >= len(points) or points[a] is None:
+            return None
+        p0 = points[a]
+        best = None
+        for f in range(a + 1, min(b + 1, len(points))):
+            if points[f] is not None:
+                d = float(np.hypot(points[f][0] - p0[0], points[f][1] - p0[1]))
+                best = d if best is None else max(best, d)
+        return best
+
+    chains: list[list[int]] = []
+    cur = [0] if hits else []
+    for i in range(1, len(hits)):
+        a, b = hits[i - 1], hits[i]
+        t = travel(a["frame"], b["frame"])
+        if (
+            a.get("player_id")
+            and a.get("player_id") == b.get("player_id")
+            and b["frame"] - a["frame"] <= max_gap
+            and t is not None
+            and t < max_travel
+        ):
+            cur.append(i)
+        else:
+            if len(cur) >= HANDLING_MIN_HITS:
+                chains.append(cur)
+            cur = [i]
+    if len(cur) >= HANDLING_MIN_HITS:
+        chains.append(cur)
+
+    drop: set[int] = set()
+    spans: list[tuple[int, int]] = []
+    for chain in chains:
+        last = hits[chain[-1]]["frame"]
+        nxt = hits[chain[-1] + 1]["frame"] if chain[-1] + 1 < len(hits) \
+            else last + max_gap
+        t_out = travel(last, nxt)
+        launches = t_out is not None and t_out >= max_travel
+        doomed = chain[:-1] if launches else chain
+        drop.update(hits[i]["frame"] for i in doomed)
+        if len(doomed) >= 2:
+            spans.append((hits[doomed[0]]["frame"], hits[doomed[-1]]["frame"]))
+
+    out = []
+    dropped = 0
+    for ev in events:
+        if (ev["type"] == "hit" and ev["frame"] in drop) or (
+            ev["type"] in ("floor_bounce", "wall_bounce")
+            and any(s < ev["frame"] < e for s, e in spans)
+        ):
+            dropped += 1
+            continue
+        out.append(ev)
+    return out, dropped
+
+
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
@@ -391,9 +496,24 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             pts, track["segments"], track["width"], fps=track["fps"]
         )
         walls = [ev for ev in kinematic if ev["type"] == "wall_bounce"]
-        merged: list[dict] = list(walls)
+        # One kink, two readings: the geometric wall test (fixed conf 0.7)
+        # vs the learned classifier. Higher confidence wins — a confident
+        # learned hit/bounce at the same kink means the ray merely crossed
+        # a wall plane (racket contacts and serve bounces did this
+        # constantly; the wall used to win unconditionally and ate them).
+        kept_walls = [
+            w for w in walls
+            if not any(
+                abs(ev["frame"] - w["frame"]) <= 3
+                and ev["confidence"] > w["confidence"]
+                for ev in learned
+            )
+        ]
+        merged: list[dict] = list(kept_walls)
         for ev in learned:
-            near_wall = any(abs(ev["frame"] - w["frame"]) <= 3 for w in walls)
+            near_wall = any(
+                abs(ev["frame"] - w["frame"]) <= 3 for w in kept_walls
+            )
             if not near_wall:
                 merged.append(ev)
         merged.sort(key=lambda ev: ev["frame"])
@@ -480,6 +600,13 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 net_y = get_spec(sport).length / 2
                 ev["player"] = "near" if best["feet_court"][1] < net_y else "far"
                 ev["player_id"] = best.get("pid")
+
+        events, n_handling = drop_handling_touches(
+            events, pts, track["width"], track["fps"]
+        )
+        if n_handling:
+            print(f"[detect_events] {clip_id}: dropped {n_handling} "
+                  f"between-point handling events")
     on_progress(0.7)
 
     with session() as s:

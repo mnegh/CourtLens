@@ -148,3 +148,54 @@ def test_court_position_attached(rally):
         # positions should be on/near the court footprint
         assert -1.5 <= ev["court_x"] <= spec.width + 1.5
         assert -1.5 <= ev["court_y"] <= spec.length + 1.5
+
+
+def test_handling_touches_dropped():
+    """A player bouncing the ball on the racket between points: >=3
+    consecutive same-pid local hits (plus the keepy-up floor bounces
+    between them) are dropped; a real rally exchange is untouched."""
+    from courtlens.pipeline.events import drop_handling_touches
+
+    fps, width = 25.0, 1920.0
+    points = [None] * 400
+    # handling at x~300: ball wiggles a few px around the racket
+    for f in range(90, 210):
+        points[f] = [300.0 + (f % 7), 800.0 + 10 * (f % 3)]
+    # rally at 260-320: ball flies across court between hits
+    for f in range(255, 330):
+        points[f] = [200.0 + 18.0 * (f - 255), 600.0]
+    evs = [
+        {"frame": 100, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 130, "type": "floor_bounce", "confidence": 0.8},
+        {"frame": 150, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 200, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 260, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 300, "type": "hit", "player_id": "far_b", "confidence": 0.9},
+    ]
+    out, dropped = drop_handling_touches(evs, points, width, fps)
+    frames = [ev["frame"] for ev in out]
+    assert 100 not in frames and 150 not in frames and 200 not in frames
+    assert 130 not in frames  # keepy-up bounce inside the chain span
+    assert 260 in frames and 300 in frames  # the real exchange survives
+    assert dropped == 4
+
+
+def test_handling_chain_keeps_launching_serve():
+    """The last touch of a handling chain that sends the ball flying (the
+    serve after bouncing the ball) is kept."""
+    from courtlens.pipeline.events import drop_handling_touches
+
+    fps, width = 25.0, 1920.0
+    points = [None] * 400
+    for f in range(90, 200):
+        points[f] = [300.0 + (f % 7), 800.0]
+    for f in range(200, 260):  # serve at 200 launches the ball
+        points[f] = [300.0 + 15.0 * (f - 200), 780.0]
+    evs = [
+        {"frame": 100, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 150, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+        {"frame": 200, "type": "hit", "player_id": "near_a", "confidence": 0.9},
+    ]
+    out, dropped = drop_handling_touches(evs, points, width, fps)
+    frames = [ev["frame"] for ev in out]
+    assert frames == [200] and dropped == 2
