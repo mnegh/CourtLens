@@ -8,8 +8,15 @@ LightGBM handles NaN natively.
 
 import numpy as np
 
-WINDOW = 5  # frames each side
+WINDOW = 5  # steps each side (one step = one frame at REF_FPS)
 CLASSES = ("none", "hit", "bounce")
+# Training footage (TrackNet, PT100) is ~30 fps, so the model knows
+# velocities as px-per-1/30s and a window spanning ~0.33 s. Higher-fps
+# clips pass step=round(fps/REF_FPS): points are sampled every `step`
+# frames and velocities stay raw per-step displacement, which reproduces
+# training-scale magnitudes and real-time span (same argument as the
+# stroke-model scaling in strokes.py).
+REF_FPS = 30.0
 
 
 def feature_names() -> list[str]:
@@ -24,13 +31,15 @@ def feature_names() -> list[str]:
     return names
 
 
-def window_features(points: list, f: int, width: float) -> np.ndarray | None:
+def window_features(
+    points: list, f: int, width: float, step: int = 1
+) -> np.ndarray | None:
     """Feature vector for frame f, or None when the center is untracked.
 
     points: per-frame [x, y] or None (image px). width: frame width for
-    normalization.
+    normalization. step: frames per feature step (round(fps/REF_FPS)).
     """
-    if f - WINDOW < 0 or f + WINDOW >= len(points):
+    if f - WINDOW * step < 0 or f + WINDOW * step >= len(points):
         return None
     if points[f] is None:
         return None
@@ -39,7 +48,7 @@ def window_features(points: list, f: int, width: float) -> np.ndarray | None:
     # per-step velocities across the window (NaN where either end is missing)
     vs = np.full((2 * WINDOW, 3), np.nan)
     for i, k in enumerate(range(-WINDOW, WINDOW)):
-        a, b = points[f + k], points[f + k + 1]
+        a, b = points[f + k * step], points[f + (k + 1) * step]
         if a is not None and b is not None:
             vx = (b[0] - a[0]) / w
             vy = (b[1] - a[1]) / w

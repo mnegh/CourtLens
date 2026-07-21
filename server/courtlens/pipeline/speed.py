@@ -22,7 +22,11 @@ from courtlens.db.models import Calibration, Event, Shot
 
 POST_HIT_SKIP = 1  # frames after contact to skip (racket blur / direction settle)
 POST_HIT_WINDOW = 7  # frames used for the fit
-MIN_FIT_FRAMES = 3
+MIN_FIT_FRAMES = 3  # minimum observations for the fit — a count, not a duration
+# SKIP and WINDOW are durations tuned at ~30 fps (skip ~0.03 s of racket
+# blur, fit over ~0.27 s of flight); scale both by round(fps/REF_FPS) so
+# high-fps clips keep the same real-time arc instead of half of it.
+REF_FPS = 30.0
 # Ground-plane speeds beyond this are parallax artifacts (ball above camera
 # height projects toward the horizon), not measurements. Padel smashes top
 # out well under this.
@@ -67,10 +71,15 @@ def compute_shots(clip_id: str) -> int:
     hits = [ev for ev in all_events if ev.type == "hit"]
     event_frames = sorted(ev.frame for ev in all_events)
 
+    # post-hit window scaled to the clip's frame rate (see REF_FPS note)
+    fscale = max(1, round(float(fps or REF_FPS) / REF_FPS))
+    skip = POST_HIT_SKIP * fscale
+    window = POST_HIT_WINDOW * fscale
+
     shots = []
     for hit in hits:
-        f0 = hit.frame + POST_HIT_SKIP
-        f1 = hit.frame + POST_HIT_SKIP + POST_HIT_WINDOW
+        f0 = hit.frame + skip
+        f1 = hit.frame + skip + window
         next_ev = next((f for f in event_frames if f > hit.frame + 2), None)
         if next_ev is not None:
             f1 = min(f1, next_ev)
@@ -96,12 +105,12 @@ def compute_shots(clip_id: str) -> int:
 
         speed_px, r2_px = fit_speed(px)
         speed_kmh = None
-        conf = r2_px * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
+        conf = r2_px * min(1.0, len(frames) / (window * 0.8))
         if mapper is not None:
             court = mapper.to_court(px)
             speed_ms, r2_c = fit_speed(court)
             speed_kmh = speed_ms * 3.6
-            conf = r2_c * min(1.0, len(frames) / (POST_HIT_WINDOW * 0.8))
+            conf = r2_c * min(1.0, len(frames) / (window * 0.8))
             if not (MIN_PLAUSIBLE_KMH <= speed_kmh <= MAX_PLAUSIBLE_KMH):
                 speed_kmh = None  # parallax artifact / stuck track
                 conf = 0.0

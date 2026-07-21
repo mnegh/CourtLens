@@ -45,14 +45,25 @@ WALL_MARGIN_M = 0.9  # court-coord distance from a wall to call it a wall bounce
 SPEED_JUMP_RATIO = 1.6  # |v| jump that suggests a hit even without reversal
 MERGE_WINDOW = 4  # frames: candidates closer than this are merged
 AUDIO_WINDOW = 3  # frames: audio onset within this of a hit boosts confidence
+# The frame windows above (V_SMOOTH, REFINE_WINDOW/FIT/GATE, MERGE_WINDOW,
+# AUDIO_WINDOW) are durations tuned on ~30 fps footage — occlusion fills,
+# smoothing spans and merge tolerances are physical-time phenomena, so
+# higher-fps clips scale them by fscale = max(1, round(fps/REF_FPS)).
+# REFINE_MIN_PTS stays a point count (fit degrees of freedom).
+REF_FPS = 30.0
+
+
+def _fscale(fps: float) -> int:
+    return max(1, round(float(fps or REF_FPS) / REF_FPS))
 
 
 def _velocities(coords: np.ndarray, fps: float) -> np.ndarray:
     """Per-frame smoothed velocity (units of coords per second)."""
     n = len(coords)
+    sm = V_SMOOTH * _fscale(fps)
     v = np.zeros_like(coords)
     for i in range(n):
-        a, b = max(0, i - V_SMOOTH), min(n - 1, i + V_SMOOTH)
+        a, b = max(0, i - sm), min(n - 1, i + sm)
         if b > a:
             v[i] = (coords[b] - coords[a]) / ((b - a) / fps)
     return v
@@ -64,6 +75,7 @@ def refine_kink_frame(
     lo: int | None = None,
     hi: int | None = None,
     accepted: list | None = None,
+    fscale: int = 1,
 ) -> int:
     """Snap a detected event to the trajectory's true vertex (changepoint fit).
 
@@ -91,17 +103,20 @@ def refine_kink_frame(
     refinement restores 84-88% with no events lost.
     """
     n = len(points)
+    gate = REFINE_GATE * fscale
+    window = REFINE_WINDOW * fscale
+    fit_span = REFINE_FIT * fscale
 
     def real(f: int) -> bool:
         return points[f] is not None and (accepted is None or accepted[f])
 
     if all(
         real(f)
-        for f in range(max(0, frame - REFINE_GATE), min(n, frame + REFINE_GATE + 1))
+        for f in range(max(0, frame - gate), min(n, frame + gate + 1))
     ):
         return frame
-    lo = max(0, frame - REFINE_WINDOW, lo if lo is not None else 0)
-    hi = min(n - 1, frame + REFINE_WINDOW, hi if hi is not None else n - 1)
+    lo = max(0, frame - window, lo if lo is not None else 0)
+    hi = min(n - 1, frame + window, hi if hi is not None else n - 1)
 
     def fit(fs: list[int]) -> tuple[float, np.ndarray]:
         """Linear x(t), y(t) fit -> (summed squared residual, velocity px/frame)."""
@@ -113,8 +128,8 @@ def refine_kink_frame(
 
     best_frame, best_gain = frame, 0.0
     for c in range(lo, hi + 1):
-        before = [f for f in range(max(0, c - REFINE_FIT), c + 1) if real(f)]
-        after = [f for f in range(c, min(n, c + REFINE_FIT + 1)) if real(f)]
+        before = [f for f in range(max(0, c - fit_span), c + 1) if real(f)]
+        after = [f for f in range(c, min(n, c + fit_span + 1)) if real(f)]
         if len(before) < REFINE_MIN_PTS or len(after) < REFINE_MIN_PTS:
             continue
         # the vertex being recovered is by definition inside/adjacent to the
@@ -122,7 +137,7 @@ def refine_kink_frame(
         # kink (arc curvature, a neighbouring event), not this contact
         if all(
             real(f)
-            for f in range(max(0, c - REFINE_GATE), min(n, c + REFINE_GATE + 1))
+            for f in range(max(0, c - gate), min(n, c + gate + 1))
         ):
             continue
         sse_b, v_b = fit(before)
@@ -238,10 +253,11 @@ def detect_candidates(
 ) -> list[dict]:
     spec = get_spec(spec_sport)
     events: list[dict] = []
+    vsm = V_SMOOTH * _fscale(fps)
 
     for s, e in segments:
         idx = [f for f in range(s, e + 1) if points[f] is not None]
-        if len(idx) < 2 * V_SMOOTH + 3:
+        if len(idx) < 2 * vsm + 3:
             continue
         px = np.array([points[f] for f in idx], dtype=np.float64)
 
@@ -253,7 +269,7 @@ def detect_candidates(
         v_img = _velocities(px, fps)
         speed_img = np.linalg.norm(v_img, axis=1)
 
-        for i in range(V_SMOOTH + 1, len(idx) - V_SMOOTH - 1):
+        for i in range(vsm + 1, len(idx) - vsm - 1):
             f = idx[i]
             cand: dict | None = None
 
@@ -307,8 +323,9 @@ def detect_candidates(
     rank = {"wall_bounce": 2, "hit": 2, "floor_bounce": 1}
     events.sort(key=lambda ev: ev["frame"])
     merged: list[dict] = []
+    merge_win = MERGE_WINDOW * _fscale(fps)
     for ev in events:
-        if merged and ev["frame"] - merged[-1]["frame"] < MERGE_WINDOW:
+        if merged and ev["frame"] - merged[-1]["frame"] < merge_win:
             prev = merged[-1]
             if (ev["confidence"], rank[ev["type"]]) > (prev["confidence"], rank[prev["type"]]):
                 merged[-1] = ev
@@ -317,14 +334,17 @@ def detect_candidates(
     return merged
 
 
-def fuse_audio(events: list[dict], onset_frames: list[int]) -> None:
+def fuse_audio(
+    events: list[dict], onset_frames: list[int], fscale: int = 1
+) -> None:
     """Boost confidence of events with a nearby audio transient, in place."""
     if not onset_frames:
         return
     onsets = np.array(onset_frames)
+    window = AUDIO_WINDOW * fscale
     for ev in events:
         near = np.min(np.abs(onsets - ev["frame"])) if len(onsets) else 999
-        if near <= AUDIO_WINDOW:
+        if near <= window:
             boost = 0.3 if ev["type"] == "hit" else 0.15
             ev["confidence"] = min(1.0, ev["confidence"] + boost)
 
@@ -368,7 +388,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     model_path = model_path_for(sport)
     if EventClassifier.available(model_path):
         learned = EventClassifier(model_path).scan(
-            pts, track["segments"], track["width"]
+            pts, track["segments"], track["width"], fps=track["fps"]
         )
         walls = [ev for ev in kinematic if ev["type"] == "wall_bounce"]
         merged: list[dict] = list(walls)
@@ -395,6 +415,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     # detections land 2-6 frames off true contact). Neighbour midpoints
     # bound each search so events never swap order or share a kink.
     accepted = track.get("accepted")
+    fscale = _fscale(track["fps"])
     events.sort(key=lambda ev: ev["frame"])
     moved = 0
     for i, ev in enumerate(events):
@@ -404,7 +425,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if i == len(events) - 1
             else (ev["frame"] + events[i + 1]["frame"]) // 2
         )
-        f = refine_kink_frame(pts, ev["frame"], lo, hi, accepted)
+        f = refine_kink_frame(pts, ev["frame"], lo, hi, accepted, fscale)
         if f != ev["frame"]:
             ev["frame"] = f
             moved += 1
@@ -426,7 +447,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 deduped.append(ev)
         events = deduped
     on_progress(0.5)
-    fuse_audio(events, audio_onset_frames(cdir / "audio.wav", track["fps"]))
+    fuse_audio(events, audio_onset_frames(cdir / "audio.wav", track["fps"]), fscale)
 
     # Hit attribution: side of the nearest detected player (when the
     # detect_players artifact exists). Resolves per-side stats and helps the

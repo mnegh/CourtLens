@@ -73,8 +73,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         for sh in shots
     ]
 
-    trail = TrailDrawer(points, track["segments"], track["width"])
-    impact = ImpactDrawer(ev_dicts, shot_dicts, track["width"])
+    trail = TrailDrawer(points, track["segments"], track["width"], track["fps"])
+    impact = ImpactDrawer(ev_dicts, shot_dicts, track["width"], track["fps"])
     pose = None
     players_file = cdir / "players.json"
     if players_file.exists():

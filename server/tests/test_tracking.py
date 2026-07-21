@@ -57,6 +57,19 @@ def test_gaps_interpolated():
         assert np.hypot(points[f][0] - tx, points[f][1] - ty) < 25
 
 
+def test_gap_bridging_scales_with_fps():
+    """A 7-frame gap is the same 0.12 s occlusion at 60fps that a 3-4 frame
+    gap is at 30fps: bridged at 60fps (MAX_GAP*2), split at 30fps."""
+    truth = parabola()
+    dets: list = [[x, y, 1.0] for x, y in truth]
+    for f in range(50, 57):  # 7 missing frames: > MAX_GAP, <= MAX_GAP*2
+        dets[f] = None
+    _, segments60, _, _ = build_track(dets, W, 60.0)
+    assert len(segments60) == 1
+    _, segments30, _, _ = build_track(dets, W, 30.0)
+    assert len(segments30) == 2
+
+
 def test_long_gap_splits_segments():
     truth = parabola()
     dets: list = [[x, y, 1.0] for x, y in truth]

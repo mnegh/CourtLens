@@ -31,7 +31,16 @@ PLAY_MASK_MARGIN_FRAC = 0.04  # hull expansion as a fraction of image width
 
 BASE_GATE_PX = 60.0  # acceptance radius at 1-frame gap (1080p-ish scale)
 GATE_PER_FRAME = 40.0  # gate growth per missed frame
-MAX_GAP = 5  # frames: longer gaps end a segment
+MAX_GAP = 5  # frames at REF_FPS: longer gaps end a segment
+# Frame-count / px-per-frame constants (MAX_GAP, STATIC_RUN_*,
+# VERTEX_MIN_SPEED) are durations and speeds tuned on ~30 fps footage.
+# At higher fps the same frame counts span less real time and per-frame
+# displacements shrink, so build_track scales them by
+# fscale = max(1, round(fps/REF_FPS)): counts multiply, px/frame speeds
+# divide. The association gates (BASE_GATE_PX/GATE_PER_FRAME) stay as-is:
+# smaller per-frame motion just makes them relatively looser, which is
+# functional (see docs/FPS_SCALING_AUDIT.md item 4).
+REF_FPS = 30.0
 MIN_SEGMENT = 4  # segments shorter than this are dropped as noise
 NEW_SEG_CONSISTENT = 3  # consecutive mutually-consistent rejects start a new segment
 
@@ -61,7 +70,7 @@ VERTEX_MAX_RESID = 8.0  # px RMS: side fit worse than this isn't a line
 VERTEX_MAX_MISS = 15.0  # px: lines that don't nearly meet -> not one vertex
 
 
-def suppress_static_runs(detections: list) -> tuple[list, list]:
+def suppress_static_runs(detections: list, fscale: int = 1) -> tuple[list, list]:
     """Drop runs of >=STATIC_RUN_FRAMES near-motionless detections.
 
     The fine-tuned detector falls back to spare balls lying near the net
@@ -77,6 +86,8 @@ def suppress_static_runs(detections: list) -> tuple[list, list]:
     """
     out = list(detections)
     dropped: list[list[float]] = []
+    static_px = STATIC_RUN_PX / fscale
+    run_frames = STATIC_RUN_FRAMES * fscale
     i = 0
     n = len(out)
     while i < n:
@@ -86,9 +97,9 @@ def suppress_static_runs(detections: list) -> tuple[list, list]:
         j = i
         while (j + 1 < n and out[j + 1] is not None
                and np.hypot(out[j + 1][0] - out[j][0],
-                            out[j + 1][1] - out[j][1]) < STATIC_RUN_PX):
+                            out[j + 1][1] - out[j][1]) < static_px):
             j += 1
-        if j - i + 1 >= STATIC_RUN_FRAMES:
+        if j - i + 1 >= run_frames:
             for k in range(i, j + 1):
                 dropped.append([float(out[k][0]), float(out[k][1])])
                 out[k] = None
@@ -96,7 +107,7 @@ def suppress_static_runs(detections: list) -> tuple[list, list]:
     return out, dropped
 
 
-def _associate(cands: list, width: int) -> tuple[list, list]:
+def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
     """Prediction-gated association over per-frame candidate lists.
 
     cands: per frame, a list of (x, y, score) sorted by score desc (may be
@@ -111,6 +122,7 @@ def _associate(cands: list, width: int) -> tuple[list, list]:
     """
     scale = width / 1920.0  # gates were tuned for 1080p-width footage
     base_gate, gate_pf = BASE_GATE_PX * scale, GATE_PER_FRAME * scale
+    max_gap = MAX_GAP * fscale
 
     n = len(cands)
     out: list = [None] * n
@@ -151,7 +163,7 @@ def _associate(cands: list, width: int) -> tuple[list, list]:
             continue
 
         gap = f - last_f
-        if gap > MAX_GAP:
+        if gap > max_gap:
             close_segment(last_f)
             if high is not None:
                 seed(f, high)
@@ -215,7 +227,7 @@ def _associate(cands: list, width: int) -> tuple[list, list]:
     return out, segments
 
 
-def _cut_static_runs(points: list, segments: list) -> list:
+def _cut_static_runs(points: list, segments: list, fscale: int = 1) -> list:
     """None-out near-motionless runs in the associated track and re-split
     segments around the holes.
 
@@ -226,6 +238,9 @@ def _cut_static_runs(points: list, segments: list) -> list:
     sits still for STATIC_RUN_FRAMES, so cut such runs out of the output too.
     """
     new_segments: list[list[int]] = []
+    static_px = STATIC_RUN_PX / fscale
+    run_frames = STATIC_RUN_FRAMES * fscale
+    max_gap = MAX_GAP * fscale
     for s, e in segments:
         idx = [f for f in range(s, e + 1) if points[f] is not None]
         # mark static runs among consecutive accepted points
@@ -235,9 +250,9 @@ def _cut_static_runs(points: list, segments: list) -> list:
             while (j + 1 < len(idx)
                    and np.hypot(points[idx[j + 1]][0] - points[idx[j]][0],
                                 points[idx[j + 1]][1] - points[idx[j]][1])
-                   < STATIC_RUN_PX * (idx[j + 1] - idx[j])):
+                   < static_px * (idx[j + 1] - idx[j])):
                 j += 1
-            if j - i + 1 >= STATIC_RUN_FRAMES:
+            if j - i + 1 >= run_frames:
                 for k in range(i, j + 1):
                     points[idx[k]] = None
             i = j + 1
@@ -246,7 +261,7 @@ def _cut_static_runs(points: list, segments: list) -> list:
         span_start = None
         prev = None
         for f in kept + [None]:
-            if f is not None and prev is not None and f - prev <= MAX_GAP:
+            if f is not None and prev is not None and f - prev <= max_gap:
                 prev = f
                 continue
             if span_start is not None:
@@ -271,7 +286,9 @@ def _fit_velocity(points: list, frames: list) -> tuple[np.ndarray, float]:
     return coef[1], rms
 
 
-def _vertex_fill(points: list, idx: list, ai: int, bi: int, scale: float) -> dict | None:
+def _vertex_fill(
+    points: list, idx: list, ai: int, bi: int, scale: float, fscale: int = 1
+) -> dict | None:
     """Try reconstructing a trajectory corner inside the gap between real
     frames idx[ai] and idx[bi]. Returns {frame: [x, y]} fills, or None when
     the evidence doesn't support a single clean vertex (caller fills
@@ -287,7 +304,7 @@ def _vertex_fill(points: list, idx: list, ai: int, bi: int, scale: float) -> dic
     if max(resid_l, resid_r) > VERTEX_MAX_RESID * scale:
         return None
     sl, sr = float(np.linalg.norm(vl)), float(np.linalg.norm(vr))
-    if min(sl, sr) < VERTEX_MIN_SPEED * scale:
+    if min(sl, sr) < VERTEX_MIN_SPEED * scale / fscale:
         return None
     if float(np.dot(vl, vr)) / (sl * sr) > np.cos(np.radians(VERTEX_MIN_TURN_DEG)):
         return None
@@ -322,7 +339,9 @@ def _vertex_fill(points: list, idx: list, ai: int, bi: int, scale: float) -> dic
     return fills
 
 
-def _interpolate(points: list, segments: list, width: int | None = None) -> None:
+def _interpolate(
+    points: list, segments: list, width: int | None = None, fscale: int = 1
+) -> None:
     """Fill interior gaps (≤ MAX_GAP by construction) in place: two-segment
     vertex fill when the gap clearly hides a trajectory corner (see
     _vertex_fill), plain linear otherwise."""
@@ -333,7 +352,10 @@ def _interpolate(points: list, segments: list, width: int | None = None) -> None
             a, b = idx[ai], idx[ai + 1]
             if b - a <= 1:
                 continue
-            fills = _vertex_fill(points, idx, ai, ai + 1, scale) if width else None
+            fills = (
+                _vertex_fill(points, idx, ai, ai + 1, scale, fscale)
+                if width else None
+            )
             if fills is None:
                 pa = np.asarray(points[a], dtype=np.float64)
                 pb = np.asarray(points[b], dtype=np.float64)
@@ -427,10 +449,11 @@ def build_track(
     Event detection needs the raw kinks; smoothing rounds off exactly the
     bounce/hit signatures it looks for.
     """
-    points, segments = _associate(_normalize_candidates(detections), width)
-    segments = _cut_static_runs(points, segments)
+    fscale = max(1, round(float(fps or REF_FPS) / REF_FPS))
+    points, segments = _associate(_normalize_candidates(detections), width, fscale)
+    segments = _cut_static_runs(points, segments, fscale)
     accepted = [p is not None for p in points]
-    _interpolate(points, segments, width)
+    _interpolate(points, segments, width, fscale)
     raw = [None if p is None else np.array(p, copy=True) for p in points]
     _rts_smooth(points, segments, fps)
     return points, segments, accepted, raw
@@ -513,6 +536,8 @@ def _filter_candidates(
             x, y = float(c[0]), float(c[1])
             if hull is not None and cv2.pointPolygonTest(hull, (x, y), False) < 0:
                 continue
+            # 2*STATIC_RUN_PX here is a spatial radius around a known
+            # distractor position, not a per-frame speed — no fps scaling
             if len(bl) and np.hypot(bl[:, 0] - x, bl[:, 1] - y).min() < 2 * STATIC_RUN_PX:
                 continue
             kept.append(c)
@@ -527,7 +552,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     if hull is not None:
         raw["detections"], n_dropped = apply_play_mask(raw["detections"], hull)
         print(f"[build_track] {clip_id}: play-area mask dropped {n_dropped} detections")
-    raw["detections"], static_pos = suppress_static_runs(raw["detections"])
+    raw["detections"], static_pos = suppress_static_runs(
+        raw["detections"], max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS))
+    )
     if static_pos:
         print(f"[build_track] {clip_id}: static-run filter dropped "
               f"{len(static_pos)} detections")

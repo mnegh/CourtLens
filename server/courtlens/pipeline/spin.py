@@ -14,7 +14,7 @@ The fitted |v0| gives speed free of ground-plane parallax — stored as
 speed_kmh_3d alongside the homography estimate for comparison.
 
 Honest limits: class-level only, never RPM; sidespin folds into "flat";
-short flights (<8 frames) or poor fits are labeled unknown.
+short flights (under ~0.27 s) or poor fits are labeled unknown.
 """
 
 import json
@@ -33,8 +33,12 @@ from courtlens.db.models import Calibration, Event, Shot
 G = 9.81
 K_DRAG = 0.018  # 0.5*rho*Cd*A/m for a padel/tennis ball, 1/m
 SPIN_THRESHOLD = 0.005  # |k_m| below this is "flat"
-MIN_FIT_FRAMES = 8
+MIN_FIT_FRAMES = 8  # at REF_FPS: rejects flight arcs under ~0.27 s
 MAX_RESIDUAL_PX = 6.0  # mean reprojection error above this -> unknown
+# The minimum arc is a duration, tuned at ~30 fps: 8 frames at 50 fps is
+# only 0.16 s of flight — too little gravity/Magnus curvature for the
+# physics fit — so scale by round(fps/REF_FPS) to keep it ~constant time.
+REF_FPS = 30.0
 BALL_R = 0.033  # m
 # Hard-anchor weight, px of residual per meter of 3D anchor miss. The
 # bounce homography point is parallax-free (ball ON the ground plane), so
@@ -283,6 +287,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     event_frames = sorted(ev.frame for ev in events)
     by_frame = {ev.frame: ev for ev in events}
+    # minimum-arc length scaled to the clip's frame rate (see REF_FPS note)
+    min_fit = MIN_FIT_FRAMES * max(1, round(float(fps or REF_FPS) / REF_FPS))
     updated = 0
     for i, shot in enumerate(shots):
         # flight window: from just after the hit to the next event (or +40)
@@ -294,7 +300,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             f for f in range(shot.hit_frame + 1, min(nxt + 1, len(points)))
             if points[f] is not None
         ]
-        if len(frames) < MIN_FIT_FRAMES:
+        if len(frames) < min_fit:
             shot.spin = "unknown"
             shot.spin_confidence = 0.0
             continue

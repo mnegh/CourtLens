@@ -62,6 +62,15 @@ MIN_PROB = 0.45
 # wrist contact (p95~6), and 26% of confident real-clip verdicts pick
 # |offset|=6 — do NOT narrow this below +-6.
 PADEL_CENTERS = (-6, -4, -2, 0, 2, 4, 6)
+# PADEL_CENTERS / DELTA_SPANS / BALL_SPAN are FRAME offsets tuned on PT100
+# footage; at higher fps the same frame counts span less real time, which
+# both shrinks the searched window and feeds the model swing deltas smaller
+# than anything it trained on. Scale all three by round(fps/REF_FPS) so a
+# 50-60 fps clip searches the same ±0.2 s and computes deltas over the
+# same real-time spans as training. (temporal deltas are raw displacement
+# over the span, and ball velocity divides by a literal BALL_SPAN=2, i.e.
+# px/frame-at-REF_FPS — so scaled spans reproduce training-scale values.)
+REF_FPS = 30.0
 # below this box height there isn't enough pixel signal for any pose model
 # (ViTPose+ small holds PCK 0.975 down to 45px — see eval_pose_small.py —
 # which unlocked tennis far players; KeypointRCNN needed 80)
@@ -115,38 +124,17 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     track = json.loads((cdir / "track.json").read_text())
     points = track["points"]
 
-    # one sequential decode pass gathering the frames around every hit
-    # (CAP_PROP_POS_FRAMES seeking is frame-inaccurate on H.264); padel
-    # searches offsets around the hit and adds delta context, tennis only
-    # needs hit±1
-    reach = (
-        max(PADEL_CENTERS) + max(DELTA_SPANS) if sport == "padel" else 1
-    )
-    wanted: set[int] = set()
-    for shot in shots:
-        wanted.update(
-            f
-            for f in range(shot.hit_frame - reach, shot.hit_frame + reach + 1)
-            if f >= 0
-        )
-    hit_frames: dict[int, np.ndarray] = {}
-    if wanted:
-        cap = cv2.VideoCapture(str(cdir / "video.mp4"))
-        last = max(wanted)
-        idx = 0
-        while idx <= last:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if idx in wanted:
-                hit_frames[idx] = frame
-            idx += 1
-        cap.release()
+    # frame offsets scaled to the clip's frame rate (see REF_FPS note)
+    fscale = max(1, round(float(track.get("fps") or REF_FPS) / REF_FPS))
+    centers = tuple(c * fscale for c in PADEL_CENTERS)
+    spans = tuple(sp * fscale for sp in DELTA_SPANS)
+    ball_span = BALL_SPAN * fscale
 
-    pose = PoseEstimator()
-    updated = 0
-    for i, shot in enumerate(shots):
-        # the hitter's box: nearest sampled frame, person closest to the ball
+    # the hitter's box per shot (players artifact + ball track only, no
+    # pixels needed): nearest sampled frame, person closest to the ball
+    reach = max(centers) + max(spans) if sport == "padel" else 1
+    prepared = []  # (shot, box), sorted by hit frame for the streaming pass
+    for shot in shots:
         cand_frames = [
             f for f in range(shot.hit_frame - stride, shot.hit_frame + stride + 1)
             if f in pframes and pframes[f]
@@ -164,22 +152,23 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                         best_d, box = d, bx
         if box is None or box[3] - box[1] < MIN_BOX_H:
             shot.stroke = "unknown"
-            continue
+        else:
+            prepared.append((shot, box))
+    prepared.sort(key=lambda t: t[0].hit_frame)
 
-        # same box for every offset, so crop coordinates stay comparable
-        offsets = [
-            o for o in range(-reach, reach + 1)
-            if hit_frames.get(shot.hit_frame + o) is not None
-        ]
-        crops, origin = [], (0, 0)
-        for o in offsets:
-            r = _crop(hit_frames[shot.hit_frame + o], box)
-            if r is not None:
-                crops.append(r[0])
-                origin = r[1]
+    pose = PoseEstimator()
+    updated = 0
+    done = 0
+
+    def classify(shot, box, crops_by_off, n_expected, origin):
+        """Pose + features + model verdict for one shot (crops complete)."""
+        nonlocal updated
+        offsets = sorted(crops_by_off)
+        # a failed crop anywhere in the window (degenerate box) -> unknown,
+        # matching the old all-or-nothing behavior
         kps_by_off = (
-            dict(zip(offsets, pose.estimate(crops)))
-            if len(crops) == len(offsets)
+            dict(zip(offsets, pose.estimate([crops_by_off[o] for o in offsets])))
+            if offsets and len(offsets) == n_expected
             else {}
         )
 
@@ -193,7 +182,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             # temporal rows at each searched offset; the most confident
             # stroke verdict anywhere in the window wins
             feats = []
-            for c in PADEL_CENTERS:
+            for c in centers:
                 mid = kps_by_off.get(c)
                 if mid is None:
                     continue
@@ -201,20 +190,20 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                     mid,
                     [
                         (kps_by_off.get(c - s), kps_by_off.get(c + s))
-                        for s in DELTA_SPANS
+                        for s in spans
                     ],
                 )
                 if ft is not None:
                     bf = ball_features(
                         mid,
-                        ball_at(c - BALL_SPAN),
+                        ball_at(c - ball_span),
                         ball_at(c),
-                        ball_at(c + BALL_SPAN),
+                        ball_at(c + ball_span),
                     )
                     feats.append(np.concatenate([ft, bf]))
             if not feats:
                 shot.stroke = "unknown"
-                continue
+                return
             stroke_probs = booster.predict(np.array(feats))[
                 :, : classes.index("ready_position")
             ]
@@ -237,7 +226,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             ]
             if not feats:
                 shot.stroke = "unknown"
-                continue
+                return
             probs = booster.predict(np.array(feats)).mean(axis=0)
             best = int(np.argmax(probs))
             label = classes[best]
@@ -253,7 +242,52 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             # -> honest unknown rather than a guess
             shot.stroke = "unknown"
             shot.stroke_confidence = None
-        on_progress(0.1 + 0.9 * (i + 1) / max(len(shots), 1))
+
+    # single sequential decode (CAP_PROP_POS_FRAMES seeking is frame-
+    # inaccurate on H.264). Only player CROPS are kept, and each shot is
+    # classified — and its crops freed — as soon as the decode passes its
+    # window: caching whole frames OOMs on match-length clips (a 12-min
+    # 50 fps clip with 394 shots needs ~35 GB of 1080p frames).
+    pending: list[dict] = []  # {shot, box, crops, n_expected, origin}
+    next_i = 0  # next prepared shot to open
+    if prepared:
+        cap = cv2.VideoCapture(str(cdir / "video.mp4"))
+        last_wanted = prepared[-1][0].hit_frame + reach
+        idx = 0
+        while idx <= last_wanted:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            while (next_i < len(prepared)
+                   and prepared[next_i][0].hit_frame - reach <= idx):
+                shot, box = prepared[next_i]
+                pending.append({"shot": shot, "box": box, "crops": {},
+                                "n_expected": 0, "origin": (0, 0)})
+                next_i += 1
+            for st in pending:
+                o = idx - st["shot"].hit_frame
+                if -reach <= o <= reach:
+                    st["n_expected"] += 1
+                    r = _crop(frame, st["box"])
+                    if r is not None:
+                        st["crops"][o] = r[0]
+                        st["origin"] = r[1]
+            while pending and pending[0]["shot"].hit_frame + reach <= idx:
+                st = pending.pop(0)
+                classify(st["shot"], st["box"], st["crops"],
+                         st["n_expected"], st["origin"])
+                done += 1
+                on_progress(0.1 + 0.9 * done / max(len(shots), 1))
+            if idx % 200 == 0:  # cancellation checkpoint during quiet spans
+                on_progress(0.1 + 0.9 * done / max(len(shots), 1))
+            idx += 1
+        cap.release()
+        # shots whose window ran past the end of the stream
+        for st in pending:
+            classify(st["shot"], st["box"], st["crops"],
+                     st["n_expected"], st["origin"])
+            done += 1
+            on_progress(0.1 + 0.9 * done / max(len(shots), 1))
 
     with session() as s:
         for shot in shots:

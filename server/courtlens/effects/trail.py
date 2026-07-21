@@ -3,15 +3,19 @@
 import numpy as np
 import cv2
 
-TRAIL_LEN = 12
+TRAIL_LEN = 12  # frames of tail at 30 fps — scaled to the clip fps below
 COLOR = (80, 220, 255)  # BGR: warm yellow
 CORE_COLOR = (200, 250, 255)
 
 
 class TrailDrawer:
-    def __init__(self, points: list, segments: list, width: int):
+    def __init__(
+        self, points: list, segments: list, width: int, fps: float = 30.0
+    ):
         self.points = points
         self.scale = width / 1920.0
+        # constant real-time tail (~0.4 s), not a constant frame count
+        self.trail_len = TRAIL_LEN * max(1, round(float(fps or 30.0) / 30.0))
         # frame -> segment start, to stop the tail from crossing segment breaks
         self.seg_start = {}
         for s, e in segments:
@@ -21,7 +25,7 @@ class TrailDrawer:
     def __call__(self, frame: np.ndarray, idx: int) -> np.ndarray:
         if idx >= len(self.points) or self.points[idx] is None:
             return frame
-        start = max(self.seg_start.get(idx, idx), idx - TRAIL_LEN)
+        start = max(self.seg_start.get(idx, idx), idx - self.trail_len)
         tail = [
             self.points[f]
             for f in range(start, idx + 1)

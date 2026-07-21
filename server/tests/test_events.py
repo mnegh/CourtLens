@@ -23,6 +23,10 @@ def pose4():
     return (k, np.zeros(5), rvec, tvec)
 
 FPS = 60.0
+# Frame tolerance for event localization: detection windows (V_SMOOTH etc.)
+# scale with fps, so localization precision is constant in real time
+# (~±0.1 s), not in frames — at 60fps that is ±6 frames.
+TOL = int(3 * FPS / 30.0)
 W, H = 1920, 1080
 G = 9.81
 
@@ -108,14 +112,14 @@ def test_events_detected_with_calibration(rally):
     for etype in ("wall_bounce", "floor_bounce"):
         tf = truth[etype]
         assert etype in by_type, f"missing {etype} (truth frame {tf}); got {by_type}"
-        assert min(abs(f - tf) for f in by_type[etype]) <= 3, (
+        assert min(abs(f - tf) for f in by_type[etype]) <= TOL, (
             f"{etype}: truth {tf}, detected {by_type[etype]}"
         )
     # A hit must be detected as an event, but hit-vs-floor_bounce typing is
     # genuinely ambiguous monocularly (documented in events.py) — audio boost,
     # player proximity, and the learned classifier resolve it later.
     all_frames = [ev["frame"] for ev in events]
-    assert min(abs(f - truth["hit"]) for f in all_frames) <= 3, (
+    assert min(abs(f - truth["hit"]) for f in all_frames) <= TOL, (
         f"hit: truth {truth['hit']}, events at {all_frames}"
     )
 
@@ -127,7 +131,7 @@ def test_wall_bounce_not_called_hit(rally):
         points, [[0, n - 1]], FPS, mapper(), pose=pose4()
     )
     for ev in events:
-        if abs(ev["frame"] - truth["wall_bounce"]) <= 3:
+        if abs(ev["frame"] - truth["wall_bounce"]) <= TOL:
             assert ev["type"] == "wall_bounce"
 
 

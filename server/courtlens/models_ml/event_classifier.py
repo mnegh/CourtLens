@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from courtlens.config import WEIGHTS_DIR
-from courtlens.models_ml.event_features import window_features
+from courtlens.models_ml.event_features import REF_FPS, window_features
 
 MODEL_PATH = WEIGHTS_DIR / "event_lgbm.txt"
 MODEL_PATH_PADEL = WEIGHTS_DIR / "event_lgbm_padel.txt"
@@ -41,14 +41,24 @@ class EventClassifier:
         return path.exists()
 
     def scan(
-        self, points: list, segments: list, width: float
+        self, points: list, segments: list, width: float,
+        fps: float = REF_FPS,
     ) -> list[dict]:
-        """Per-segment scan -> [{frame, type, confidence}] after NMS."""
+        """Per-segment scan -> [{frame, type, confidence}] after NMS.
+
+        fps scales the feature window to the clip: the model trained on
+        ~30 fps trajectories, so higher-fps clips sample every
+        k = round(fps/REF_FPS) frames (event_features REF_FPS note) and
+        the NMS windows widen by k to keep their real-time span. Every
+        frame is still scanned — only the feature window strides.
+        """
+        k = max(1, round(float(fps or REF_FPS) / REF_FPS))
+        nms = NMS_WINDOW * k
         events: list[dict] = []
         for s, e in segments:
             frames, feats = [], []
             for f in range(s, e + 1):
-                x = window_features(points, f, width)
+                x = window_features(points, f, width, step=k)
                 if x is not None:
                     frames.append(f)
                     feats.append(x)
@@ -66,12 +76,12 @@ class EventClassifier:
                     # greater than every earlier neighbor, >= later ones)
                     before = [
                         by_frame[g][ci]
-                        for g in range(f - NMS_WINDOW, f)
+                        for g in range(f - nms, f)
                         if g in by_frame
                     ]
                     after = [
                         by_frame[g][ci]
-                        for g in range(f + 1, f + NMS_WINDOW + 1)
+                        for g in range(f + 1, f + nms + 1)
                         if g in by_frame
                     ]
                     if all(p > q for q in before) and all(p >= q for q in after):
@@ -84,7 +94,7 @@ class EventClassifier:
         # rally speeds); keep the higher-confidence reading, hits on ties
         merged: list[dict] = []
         for ev in events:
-            if merged and ev["frame"] - merged[-1]["frame"] < NMS_WINDOW:
+            if merged and ev["frame"] - merged[-1]["frame"] < nms:
                 prev = merged[-1]
                 if (ev["confidence"], ev["type"] == "hit") > (
                     prev["confidence"], prev["type"] == "hit"

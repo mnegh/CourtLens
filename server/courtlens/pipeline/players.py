@@ -1,6 +1,6 @@
 """detect_players stage: person detection -> court positions -> side stats.
 
-Samples every STRIDE-th frame, detects persons, maps feet to court
+Samples frames at a constant SAMPLE_HZ (10 Hz), detects persons, maps feet to court
 coordinates, keeps those on/near the court (sport-aware margins + horizon
 check), runs pose on each kept player crop, and aggregates per-side movement
 stats. Artifact: <clip_dir>/players.json
@@ -36,7 +36,15 @@ from courtlens.db import session
 from courtlens.db.models import Calibration
 from courtlens.pipeline import appearance
 
-STRIDE = 3  # detect every 3rd frame
+STRIDE = 3  # reference stride: every 3rd frame at 30 fps = 10 Hz sampling
+# Sampling runs at a constant real-time rate, not a constant frame stride:
+# every sample-count constant below (MAX_GAP_SAMPLES, SPLIT_WIN,
+# SPLIT_PERSIST, min_samples) was tuned at 30 fps / stride 3 = 10 Hz, and
+# a fixed stride at 50-60 fps would both compress their real-time meaning
+# and cost 1.7-2x the GPU per video-second. run() uses
+# stride = max(1, round(fps / SAMPLE_HZ)); the stride is stored in
+# players.json and all downstream consumers read it from the artifact.
+SAMPLE_HZ = 10.0
 BATCH = 8
 # meters beyond the lines still counted as a player position: (sides, ends).
 # Padel back walls are solid glass (nobody stands behind them on the ground
@@ -92,7 +100,7 @@ def _pose_crop(frame: np.ndarray, box: list) -> tuple | None:
     return frame[y1:y2, x1:x2], (x1, y1)
 
 
-def _build_tracks(frames: dict) -> list[dict]:
+def _build_tracks(frames: dict, stride: int = STRIDE) -> list[dict]:
     """Greedy nearest-neighbour linking of detections across samples.
 
     Returns tracks as {"obs": [(frame, det_index, (x, y)), ...]}; every
@@ -104,9 +112,9 @@ def _build_tracks(frames: dict) -> list[dict]:
         for ti, t in enumerate(tracks):
             lf, (lx, ly) = t["last"]
             gap = f - lf
-            if gap > MAX_GAP_SAMPLES * STRIDE:
+            if gap > MAX_GAP_SAMPLES * stride:
                 continue  # retired
-            gate = min(MAX_STEP_M * max(1.0, gap / STRIDE), 4.0)
+            gate = min(MAX_STEP_M * max(1.0, gap / stride), 4.0)
             for pi, p in enumerate(persons):
                 x, y = p["feet_court"]
                 d = float(np.hypot(x - lx, y - ly))
@@ -183,7 +191,7 @@ def _filter_phantoms(
     MAX_SIDE_PLAYERS per court half, preferring the longest tracks (real
     players fragment into long tracks; leaked spectators rarely outrank them).
     """
-    tracks = _build_tracks(frames)
+    tracks = _build_tracks(frames, stride)
     min_samples = max(3, int(MIN_TRACK_SECONDS * fps / stride))
     det_track: dict[tuple, dict] = {}  # (frame, det_index) -> track
     for t in tracks:
@@ -224,7 +232,7 @@ RIVAL_MIN_OBS = 20   # smaller clusters have too noisy a mean to testify
 ATTACH_VETO = 0.30   # positional attach blocked above this distance
 
 
-def _assign_identities(frames: dict, net_y: float) -> None:
+def _assign_identities(frames: dict, net_y: float, stride: int = STRIDE) -> None:
     """Tag every kept detection with a persistent player id.
 
     Tracks (rebuilt on the filtered frames) fragment whenever a player is
@@ -265,7 +273,7 @@ def _assign_identities(frames: dict, net_y: float) -> None:
     """
     segments = [
         seg
-        for t in sorted(_build_tracks(frames), key=lambda t: t["obs"][0][0])
+        for t in sorted(_build_tracks(frames, stride), key=lambda t: t["obs"][0][0])
         for seg in _split_on_appearance(t["obs"], frames)
     ]
     if not segments:
@@ -486,6 +494,10 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     cap = cv2.VideoCapture(str(cdir / "video.mp4"))
     fps = cap.get(cv2.CAP_PROP_FPS)
+    # constant 10 Hz sampling regardless of clip fps (see SAMPLE_HZ note).
+    # Half-up rounding, not round() (banker's): 25 fps must keep the tuned
+    # stride 3 (8.3 Hz, the closer rate) rather than flip to 2 (12.5 Hz).
+    stride = max(1, int(float(fps or 30.0) / SAMPLE_HZ + 0.5))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     detector = _get_detector()
     pose = _get_pose()
@@ -556,7 +568,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         ok, frame = cap.read()
         if not ok:
             break
-        if idx % STRIDE == 0:
+        if idx % stride == 0:
             batch_frames.append(frame)
             batch_ids.append(idx)
             if len(batch_frames) >= BATCH:
@@ -567,7 +579,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cap.release()
 
     raw_dets = sum(len(v) for v in frames.values())
-    frames = _filter_phantoms(frames, spec.length / 2, fps, STRIDE)
+    frames = _filter_phantoms(frames, spec.length / 2, fps, stride)
     kept_dets = sum(len(v) for v in frames.values())
     if raw_dets:
         print(
@@ -575,9 +587,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             f"{kept_dets}/{raw_dets} detections"
         )
 
-    _assign_identities(frames, spec.length / 2)
-    stats = _side_stats(frames, spec.length / 2, fps, STRIDE)
-    stats["players"] = _player_stats(frames, fps, STRIDE)
+    _assign_identities(frames, spec.length / 2, stride)
+    stats = _side_stats(frames, spec.length / 2, fps, stride)
+    stats["players"] = _player_stats(frames, fps, stride)
     # per-pid mean appearance kept in the artifact (enables carrying names
     # across clips of one session later); raw per-detection descriptors are
     # in-memory only
@@ -592,7 +604,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             stats["players"][pid]["appearance"] = [
                 round(float(x), 4) for x in appearance.mean_desc(ds)
             ]
-    artifact = {"stride": STRIDE, "fps": fps,
+    artifact = {"stride": stride, "fps": fps,
                 "frames": {str(k): v for k, v in frames.items()},
                 "stats": stats}
     (cdir / "players.json").write_text(json.dumps(artifact))
