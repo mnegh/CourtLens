@@ -175,3 +175,11 @@ def test_serve_box_call():
     assert call([ret]) is None
     assert serve_box_call(100, None, [{**bounce, "court_x": 7.5,
                                        "court_y": 14.0}], NET, DEPTH, BOX_X) is None
+    # the serve's own feed bounce (at the server, right after the early-
+    # detected hit frame) is skipped; the real landing decides
+    feed = {"frame": 108, "type": "floor_bounce", "court_x": 2.8, "court_y": 2.4}
+    assert call([feed, {**bounce, "court_x": 7.5, "court_y": 14.0}, ret]) is True
+    # feed bounce with no real landing after it -> no call, not a fault
+    assert call([feed, ret]) is None
+    # a "bounce" with parallax-garbage coords is not a floor contact
+    assert call([{**bounce, "court_x": 9.3, "court_y": 24.5}, ret]) is None

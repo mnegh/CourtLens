@@ -27,7 +27,6 @@ import numpy as np
 
 from courtlens.config import clip_dir
 
-PLAY_MASK_MARGIN_FRAC = 0.04  # hull expansion as a fraction of image width
 
 BASE_GATE_PX = 60.0  # acceptance radius at 1-frame gap (1080p-ish scale)
 GATE_PER_FRAME = 40.0  # gate growth per missed frame
@@ -459,10 +458,23 @@ def build_track(
     return points, segments, accepted, raw
 
 
-def play_area_hull(clip_id: str, width: int, height: int) -> np.ndarray | None:
-    """Image-space convex hull of the calibrated court volume (floor corners +
-    glass tops + air above), used to drop detections from neighboring courts.
-    Returns Nx2 hull or None when the clip has no pose calibration."""
+MASK_GRID_PX = 8  # ray-mask resolution (cells)
+MASK_BOX_MARGIN_M = 1.0  # court box expanded horizontally (calibration slop)
+MASK_AIR_H = 7.0  # lob airspace cap, matches the old hull's top corners
+
+
+def play_area_mask(clip_id: str, width: int, height: int) -> np.ndarray | None:
+    """Boolean grid (H//G x W//G): does this pixel's camera ray pass through
+    the court volume at all?
+
+    The old convex hull of projected court corners covered nearly the whole
+    frame on behind-court mounts, so lounge areas beside the glass and the
+    glass panels themselves (reflections of our own ball — detector-proof
+    by appearance, see PROGRESS 2026-07-22) sailed through. A ray that
+    never intersects the court box cannot contain the in-play ball, even
+    airborne. Rays through the glass INTO the court volume (background
+    courts behind our far glass) still pass — that band remains a known
+    monocular limit. None when the clip has no pose calibration."""
     import cv2
 
     from courtlens.court.spec import get_spec
@@ -480,61 +492,70 @@ def play_area_hull(clip_id: str, width: int, height: int) -> np.ndarray | None:
     if not res.get("camera_matrix"):
         return None
     spec = get_spec(cal.sport)
-    corners = []
-    for x in (0.0, spec.width):
-        for y in (0.0, spec.length):
-            for z in (0.0, 3.0, 7.0):  # floor, glass top, lob airspace
-                corners.append((x, y, z))
-    proj, _ = cv2.projectPoints(
-        np.array(corners, dtype=np.float64),
-        np.array(res["rvec"], dtype=np.float64),
-        np.array(res["tvec"], dtype=np.float64),
-        np.array(res["camera_matrix"], dtype=np.float64),
-        np.array(res.get("dist_coeffs") or [0, 0, 0, 0, 0], dtype=np.float64),
+    k = np.array(res["camera_matrix"], dtype=np.float64)
+    dist = np.array(res.get("dist_coeffs") or [0, 0, 0, 0, 0], dtype=np.float64)
+    r, _ = cv2.Rodrigues(np.array(res["rvec"], dtype=np.float64).reshape(3))
+    cam = -r.T @ np.array(res["tvec"], dtype=np.float64).reshape(3)
+
+    g = MASK_GRID_PX
+    gw, gh = (width + g - 1) // g, (height + g - 1) // g
+    us, vs = np.meshgrid(
+        (np.arange(gw) + 0.5) * g, (np.arange(gh) + 0.5) * g
     )
-    pts = proj.reshape(-1, 2).astype(np.float32)
-    hull = cv2.convexHull(pts).reshape(-1, 2)
-    # expand outward from the centroid so near-boundary balls survive
-    c = hull.mean(axis=0)
-    margin = PLAY_MASK_MARGIN_FRAC * width
-    out = []
-    for p in hull:
-        d = p - c
-        n = np.linalg.norm(d)
-        out.append(p + d / n * margin if n > 1e-6 else p)
-    return np.array(out, dtype=np.float32)
+    uv = np.stack([us.ravel(), vs.ravel()], axis=1).astype(np.float64)
+    und = cv2.undistortPoints(uv.reshape(-1, 1, 2), k, dist, P=k).reshape(-1, 2)
+    ones = np.ones((len(und), 1))
+    dirs = (r.T @ (np.linalg.inv(k) @ np.hstack([und, ones]).T)).T
+
+    m = MASK_BOX_MARGIN_M
+    lo = np.array([-m, -m, 0.0])
+    hi = np.array([spec.width + m, spec.length + m, MASK_AIR_H])
+    # slab test: ray cam + t*dir vs the court box, t > 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv = 1.0 / dirs
+        t0 = (lo - cam) * inv
+        t1 = (hi - cam) * inv
+    tmin = np.nanmax(np.minimum(t0, t1), axis=1)
+    tmax = np.nanmin(np.maximum(t0, t1), axis=1)
+    hits = (tmax >= np.maximum(tmin, 0.0)) & (tmax > 0)
+    mask = hits.reshape(gh, gw)
+    # one-cell dilation keeps boundary balls (detector jitter) alive
+    mask = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    return mask
 
 
-def apply_play_mask(detections: list, hull: np.ndarray) -> tuple[list, int]:
-    """None-out detections outside the hull. Returns (filtered, n_dropped)."""
-    import cv2
+def _in_mask(mask: np.ndarray, x: float, y: float) -> bool:
+    gy = min(int(y) // MASK_GRID_PX, mask.shape[0] - 1)
+    gx = min(int(x) // MASK_GRID_PX, mask.shape[1] - 1)
+    return bool(mask[max(gy, 0), max(gx, 0)])
 
+
+def apply_play_mask(detections: list, mask: np.ndarray) -> tuple[list, int]:
+    """None-out detections whose ray misses the court volume."""
     filtered = list(detections)
     dropped = 0
     for i, d in enumerate(filtered):
         if d is None:
             continue
-        if cv2.pointPolygonTest(hull, (float(d[0]), float(d[1])), False) < 0:
+        if not _in_mask(mask, float(d[0]), float(d[1])):
             filtered[i] = None
             dropped += 1
     return filtered, dropped
 
 
 def _filter_candidates(
-    cands: list, hull: np.ndarray | None, blacklist: list
+    cands: list, mask: np.ndarray | None, blacklist: list
 ) -> list:
-    """Drop candidates outside the play hull or near a static-distractor
+    """Drop candidates outside the play mask or near a static-distractor
     position (spare balls emit faint blobs on frames the top-1 filter never
     saw)."""
-    import cv2
-
     bl = np.array(blacklist, dtype=np.float64).reshape(-1, 2)
     out = []
     for frame_cands in cands:
         kept = []
         for c in frame_cands:
             x, y = float(c[0]), float(c[1])
-            if hull is not None and cv2.pointPolygonTest(hull, (x, y), False) < 0:
+            if mask is not None and not _in_mask(mask, x, y):
                 continue
             # 2*STATIC_RUN_PX here is a spatial radius around a known
             # distractor position, not a per-frame speed — no fps scaling
@@ -548,9 +569,9 @@ def _filter_candidates(
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     raw = json.loads((cdir / "ball_raw.json").read_text())
-    hull = play_area_hull(clip_id, raw["width"], raw["height"])
-    if hull is not None:
-        raw["detections"], n_dropped = apply_play_mask(raw["detections"], hull)
+    mask = play_area_mask(clip_id, raw["width"], raw["height"])
+    if mask is not None:
+        raw["detections"], n_dropped = apply_play_mask(raw["detections"], mask)
         print(f"[build_track] {clip_id}: play-area mask dropped {n_dropped} detections")
     raw["detections"], static_pos = suppress_static_runs(
         raw["detections"], max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS))
@@ -560,7 +581,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
               f"{len(static_pos)} detections")
     cands = raw.get("candidates")
     if cands is not None:
-        cands = _filter_candidates(cands, hull, static_pos)
+        cands = _filter_candidates(cands, mask, static_pos)
     else:  # legacy artifact without candidate blobs
         cands = raw["detections"]
     on_progress(0.1)

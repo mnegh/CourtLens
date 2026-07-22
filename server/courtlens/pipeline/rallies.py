@@ -12,6 +12,7 @@ manually set winners are preserved by matching rally spans.
 """
 
 import json
+import math
 from typing import Callable
 
 from sqlmodel import select
@@ -107,6 +108,15 @@ CENTER_GRACE_M = 0.4  # near the center line the diagonal half is ambiguous
 # later means intermediate hits went undetected and the bounce belongs to
 # a different shot — no call rather than a wrong one.
 SERVE_FLIGHT_MAX_S = 2.0
+# The padel serve bounces the ball at the server's feet before the strike;
+# with detected hit frames often a few frames early, that feed bounce lands
+# AFTER the hit in the event stream — a bounce this close to the server
+# this soon is the feed, not the serve's landing. Skip it.
+SERVE_FEED_MAX_S = 0.6
+SERVE_FEED_RADIUS_M = 3.0
+# A "bounce" whose court position is beyond the court by more than this is
+# an airborne kink misread (parallax), not a floor contact — no call.
+BOUNCE_SANE_M = 1.5
 
 
 def serve_box_call(
@@ -126,18 +136,30 @@ def serve_box_call(
         return None
     nxt = next((ev["frame"] for ev in events
                 if ev["frame"] > serve_frame and ev["type"] == "hit"), None)
-    bounce = next(
-        (ev for ev in events
-         if ev["frame"] > serve_frame and ev["type"] == "floor_bounce"
-         and (nxt is None or ev["frame"] < nxt)),
-        None,
-    )
+    hx, hy = feet
+    bounce = None
+    for ev in events:
+        if ev["frame"] <= serve_frame or ev["type"] != "floor_bounce":
+            continue
+        if nxt is not None and ev["frame"] >= nxt:
+            break
+        if (
+            ev.get("court_x") is not None
+            and ev["frame"] - serve_frame <= SERVE_FEED_MAX_S * fps
+            and (ev["court_y"] - net_y) * (hy - net_y) > 0
+            and math.hypot(ev["court_x"] - hx, ev["court_y"] - hy)
+            <= SERVE_FEED_RADIUS_M
+        ):
+            continue  # the server's own feed bounce, not the serve's landing
+        bounce = ev
+        break
     if bounce is None or bounce.get("court_x") is None or bounce.get("court_y") is None:
         return None
     if bounce["frame"] - serve_frame > SERVE_FLIGHT_MAX_S * fps:
         return None
     bx, by = bounce["court_x"], bounce["court_y"]
-    hx, hy = feet
+    if not -BOUNCE_SANE_M <= by <= 2 * net_y + BOUNCE_SANE_M:
+        return None  # airborne kink misread as a bounce — position is garbage
     # opposite side of the net
     if (by - net_y) * (hy - net_y) >= 0:
         return False
