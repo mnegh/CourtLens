@@ -39,6 +39,10 @@ export default function CalibrationCanvas({
   const [hover, setHover] = useState<Hover | null>(null);
   const [sources, setSources] = useState<CalibrationSource[]>([]);
   const [copyFrom, setCopyFrom] = useState<string>("");
+  // frame used for clicking (seconds) — clips that open on a splash
+  // screen calibrate from a later frame; the mount is fixed, so already
+  // placed points stay valid when the frame changes
+  const [frameT, setFrameT] = useState(0);
   const dragging = useRef<string | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
 
@@ -115,7 +119,9 @@ export default function CalibrationCanvas({
     setBusy(true);
     setError(null);
     try {
-      const cal = await api.createCalibration(clip.id, sport, points, refine);
+      const cal = await api.createCalibration(
+        clip.id, sport, points, refine, frameT,
+      );
       setResult(cal);
       setPoints(cal.points); // may be snapped/normalized by the server
       onCalibrated?.(cal);
@@ -149,7 +155,7 @@ export default function CalibrationCanvas({
           }}
         >
           <image
-            href={api.frameUrl(clip.id)}
+            href={api.frameUrl(clip.id, frameT)}
             width={clip.width}
             height={clip.height}
           />
@@ -199,7 +205,7 @@ export default function CalibrationCanvas({
                   viewBox={`${hover.u - region / 2} ${hover.v - region / 2} ${region} ${region}`}
                 >
                   <image
-                    href={api.frameUrl(clip.id)}
+                    href={api.frameUrl(clip.id, frameT)}
                     width={clip.width}
                     height={clip.height}
                   />
@@ -251,6 +257,26 @@ export default function CalibrationCanvas({
             <option value="padel">padel</option>
             <option value="tennis">tennis</option>
           </select>
+        </label>
+        <label className="clip-details">
+          frame:{" "}
+          <input
+            type="range"
+            min={0}
+            max={Math.max(Math.floor(clip.duration_s ?? 0) - 1, 0)}
+            step={1}
+            value={frameT}
+            onChange={(e) => setFrameT(Number(e.target.value))}
+          />{" "}
+          <input
+            type="number"
+            min={0}
+            max={Math.max(Math.floor(clip.duration_s ?? 0) - 1, 0)}
+            value={frameT}
+            onChange={(e) => setFrameT(Math.max(0, Number(e.target.value)))}
+            style={{ width: "4.5em" }}
+          />
+          s
         </label>
         {activeKp ? (
           <div className="calib-guide">
@@ -332,7 +358,7 @@ export default function CalibrationCanvas({
                 setBusy(true);
                 setError(null);
                 try {
-                  const cal = await api.autoCalibration(clip.id, sport);
+                  const cal = await api.autoCalibration(clip.id, sport, frameT);
                   setResult(cal);
                   setPoints(cal.points);
                   onCalibrated?.(cal);

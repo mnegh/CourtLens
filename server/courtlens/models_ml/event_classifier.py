@@ -21,7 +21,10 @@ MODEL_PATH = WEIGHTS_DIR / "event_lgbm.txt"
 MODEL_PATH_PADEL = WEIGHTS_DIR / "event_lgbm_padel.txt"
 PROB_THRESHOLD = 0.45
 NMS_WINDOW = 4
-TYPE_MAP = {1: "hit", 2: "floor_bounce"}
+# class column -> event type. The tennis model is 3-class (none/hit/
+# bounce); the padel model adds a learned wall class (PT100-mined glass
+# rebounds) — scan only reads columns the loaded model actually has.
+TYPE_MAP = {1: "hit", 2: "floor_bounce", 3: "wall_bounce"}
 
 
 def model_path_for(sport: str) -> Path:
@@ -67,6 +70,8 @@ class EventClassifier:
             probs = self.booster.predict(np.asarray(feats))
             by_frame = dict(zip(frames, probs))
             for ci, etype in TYPE_MAP.items():
+                if ci >= probs.shape[1]:
+                    continue  # 3-class (tennis) model: no wall column
                 for i, f in enumerate(frames):
                     p = probs[i][ci]
                     if p < PROB_THRESHOLD:

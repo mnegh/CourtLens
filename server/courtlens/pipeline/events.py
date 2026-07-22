@@ -495,14 +495,43 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         learned = EventClassifier(model_path).scan(
             pts, track["segments"], track["width"], fps=track["fps"]
         )
-        walls = [ev for ev in kinematic if ev["type"] == "wall_bounce"]
-        # One kink, two readings: the geometric wall test (fixed conf 0.7)
-        # vs the learned classifier. Higher confidence wins — a confident
-        # learned hit/bounce at the same kink means the ray merely crossed
-        # a wall plane (racket contacts and serve bounces did this
-        # constantly; the wall used to win unconditionally and ate them).
+        # The 4-class padel model emits learned wall_bounce events; the
+        # geometric ray test now serves as their location veto (a wall can
+        # only exist where the image ray meets a wall plane) instead of
+        # being the sole wall source.
+        l_walls = [
+            ev for ev in learned
+            if ev["type"] == "wall_bounce"
+            and (
+                pose is None
+                or ray_hits_wall(pts[ev["frame"]], *pose, spec=spec)
+                is not None
+            )
+        ]
+        learned = [ev for ev in learned if ev["type"] != "wall_bounce"]
+        # wall pool: kinematic guesses (fixed conf 0.7) + vetoed learned
+        # walls, deduped within +-3 frames keeping the higher confidence
+        walls = sorted(
+            [ev for ev in kinematic if ev["type"] == "wall_bounce"] + l_walls,
+            key=lambda ev: (ev["frame"], -ev["confidence"]),
+        )
+        deduped_walls: list[dict] = []
+        for w in walls:
+            near = next(
+                (d for d in deduped_walls if abs(d["frame"] - w["frame"]) <= 3),
+                None,
+            )
+            if near is None:
+                deduped_walls.append(w)
+            elif w["confidence"] > near["confidence"]:
+                deduped_walls[deduped_walls.index(near)] = w
+        # One kink, two readings: wall vs learned hit/bounce. Higher
+        # confidence wins — a confident learned hit/bounce at the same kink
+        # means the ray merely crossed a wall plane (racket contacts and
+        # serve bounces did this constantly; the wall used to win
+        # unconditionally and ate them).
         kept_walls = [
-            w for w in walls
+            w for w in deduped_walls
             if not any(
                 abs(ev["frame"] - w["frame"]) <= 3
                 and ev["confidence"] > w["confidence"]

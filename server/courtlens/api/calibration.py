@@ -63,6 +63,13 @@ class CalibrationRequest(BaseModel):
     # snap clicks to detected white-line intersections and iterate
     # predict -> snap -> recalibrate until convergence
     refine: bool = False
+    # video time (seconds) of the frame the user clicked on — clips that
+    # open with a splash/intro screen are calibrated from a later frame
+    frame_t: float = 0.0
+
+
+SNAP_RADIUS_M = 0.35  # court meters a snap may search around the prediction
+SNAP_MIN_ROI_PX = 6  # smaller windows can't resolve a line intersection
 
 
 def _refine_points(
@@ -93,7 +100,7 @@ def _refine_points(
         k = np.array(res.camera_matrix)
         dist = np.array(res.dist_coeffs)
         rv, tv = np.array(res.rvec), np.array(res.tvec)
-        roi = 40 if it == 0 else 22
+        roi_base = 40 if it == 0 else 22
         snapped = {}
         n_snapped = 0
         for kid in line_keys:
@@ -102,10 +109,31 @@ def _refine_points(
             u, v = proj.reshape(2)
             if not (0 <= u < image_size[0] and 0 <= v < image_size[1]):
                 continue
-            s = snap_to_line_intersection(img, (u, v), roi=roi)
+            # Metric snap radius: never search farther than SNAP_RADIUS_M of
+            # court around the prediction. A fixed pixel window spans a
+            # meter+ at the compressed far end of a low mount, where it
+            # latches onto the net tape / neighboring lines and drags the
+            # far service line upward (reported on the c170 clip). Too
+            # compressed to search reliably -> keep the user's click as-is.
+            probe = xyz + np.array([[0.25, 0.25, 0.0]])
+            pproj, _ = cv2.projectPoints(probe, rv, tv, k, dist)
+            px_per_m = float(
+                np.linalg.norm(pproj.reshape(2) - (u, v))
+            ) / float(np.hypot(0.25, 0.25))
+            roi_k = int(min(roi_base, SNAP_RADIUS_M * px_per_m))
+            if roi_k < SNAP_MIN_ROI_PX:
+                if kid in current:
+                    snapped[kid] = current[kid]
+                continue
+            s = snap_to_line_intersection(img, (u, v), roi=roi_k)
             if s:
                 snapped[kid] = (round(s[0], 2), round(s[1], 2))
                 n_snapped += 1
+            elif kid in current:
+                # no clean intersection found — keep the click rather than
+                # dropping the point (losing a far corner from the solve is
+                # far worse than an unrefined one)
+                snapped[kid] = current[kid]
         # keep user-supplied non-line points (net posts etc.) as-is
         for kid, p in points.items():
             if kid not in line_keys:
@@ -128,9 +156,9 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
     spec = get_spec(req.sport)
     points_in = req.points
     if req.refine:
-        frame = clip_dir(clip_id) / "frame_0.00.jpg"
+        frame = clip_dir(clip_id) / f"frame_{req.frame_t:.2f}.jpg"
         if not frame.exists():
-            get_frame(clip_id, 0.0)  # extract via the existing endpoint logic
+            get_frame(clip_id, req.frame_t)  # extract via the endpoint logic
         points_in = _refine_points(
             spec, req.points, frame, (clip.width, clip.height)
         )
@@ -164,18 +192,19 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
 
 
 @router.post("/clips/{clip_id}/calibration/auto")
-def auto_calibration(clip_id: str, sport: str = "tennis") -> dict:
+def auto_calibration(clip_id: str, sport: str = "tennis", t: float = 0.0) -> dict:
     """Zero-click calibration: ensemble of court keypoint detectors propose
     points; each proposal (raw and snap-refined) is calibrated and the best
-    physically-sane solve wins."""
+    physically-sane solve wins. t: base-frame time in seconds (clips that
+    open with a splash screen calibrate from a later frame)."""
     import cv2
 
     from courtlens.court.calibrate import pose_is_sane
     from courtlens.models_ml.court_keypoints import CourtKeypointDetector
 
-    frame = clip_dir(clip_id) / "frame_0.00.jpg"
+    frame = clip_dir(clip_id) / f"frame_{t:.2f}.jpg"
     if not frame.exists():
-        get_frame(clip_id, 0.0)
+        get_frame(clip_id, t)
     img = cv2.imread(str(frame))
     if img is None:
         raise HTTPException(409, "clip not ingested yet")

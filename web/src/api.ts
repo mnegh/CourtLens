@@ -295,8 +295,8 @@ export const api = {
     ),
   courtSpec: (sport: string) =>
     fetch(`/api/court/${sport}`).then((r) => json<CourtSpec>(r)),
-  autoCalibration: (clipId: string, sport: string) =>
-    fetch(`/api/clips/${clipId}/calibration/auto?sport=${sport}`, {
+  autoCalibration: (clipId: string, sport: string, frameT = 0) =>
+    fetch(`/api/clips/${clipId}/calibration/auto?sport=${sport}&t=${frameT}`, {
       method: "POST",
     }).then((r) => json<CalibrationData>(r)),
   listCalibrations: () =>
@@ -316,10 +316,11 @@ export const api = {
     sport: string,
     points: Record<string, [number, number]>,
     refine = true,
+    frameT = 0,
   ) =>
     fetch(`/api/clips/${clipId}/calibration`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sport, points, refine }),
+      body: JSON.stringify({ sport, points, refine, frame_t: frameT }),
     }).then((r) => json<CalibrationData>(r)),
 };
