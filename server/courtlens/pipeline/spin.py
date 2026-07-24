@@ -239,6 +239,25 @@ def classify(k_m: float, residual_px: float) -> tuple[str, float]:
     return spin, round(quality * strength, 3)
 
 
+def lifter_applies(anchor: dict | None, fit_accepted: bool) -> bool:
+    """Should the learned lifter supply this shot's 3D speed?
+
+    Unanchored shots: always — the free fit rides the monocular
+    depth/speed ambiguity and the lifter roughly halves its error.
+
+    Anchored shots: only when the physics fit was REJECTED. An anchor is
+    worth no more than the event that produced it, and a mistyped one
+    both displaces the anchor (an airborne ball's ground projection
+    carries the full parallax error) and truncates the flight window,
+    which is exactly what pushes the residual past MAX_RESIDUAL_PX. The
+    alternative for those shots is no 3D speed at all — i.e. the
+    ground-plane number, whose error on airborne balls is an order of
+    magnitude worse than the lifter's on this subset
+    (scripts/eval_ball_speed.py).
+    """
+    return anchor is None or not fit_accepted
+
+
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
@@ -341,6 +360,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             frame_offsets=offsets,
             anchor=anchor,
         )
+        accepted = False
         if fit is None:
             shot.spin = "unknown"
             shot.spin_confidence = 0.0
@@ -350,16 +370,13 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
             if fit["residual_px"] <= MAX_RESIDUAL_PX:
                 shot.speed_kmh_3d = round(fit["speed_ms"] * 3.6, 1)
+                accepted = True
                 if spec is not None:
                     shot.net_clearance_m = net_clearance(fit, spec)
             updated += 1
-        if anchor is None and lifter is not None:
-            good_fit = (
-                fit if fit is not None
-                and fit["residual_px"] <= MAX_RESIDUAL_PX else None
-            )
+        if lifter is not None and lifter_applies(anchor, accepted):
             lifted = lifter.predict_speed(
-                img, offsets, fps, mapper, pose, good_fit
+                img, offsets, fps, mapper, pose, fit if accepted else None
             )
             if lifted is not None:
                 shot.speed_kmh_3d = round(lifted * 3.6, 1)

@@ -85,6 +85,25 @@ def test_rally_segmentation():
     assert r2["suggested_winner"] == "near"
 
 
+def test_double_bounce_overrides_last_bounce():
+    fps = 60.0
+    points = [[100.0, 100.0]] * 1000
+    events = [
+        {"frame": 100, "type": "hit", "court_y": None},
+        {"frame": 130, "type": "floor_bounce", "court_y": 15.0},
+        {"frame": 150, "type": "wall_bounce", "court_y": 18.0},
+        # second far-side floor bounce, no hit between: far double-bounced
+        {"frame": 170, "type": "floor_bounce", "court_y": 16.0},
+        # later near-side bounce: different side, not a double — the
+        # last-bounce rule alone would have said far, the double says near
+        {"frame": 200, "type": "floor_bounce", "court_y": 4.0},
+        {"frame": 230, "type": "hit", "court_y": None},
+    ]
+    rallies = segment(points, events, fps)
+    assert len(rallies) == 1
+    assert rallies[0]["suggested_winner"] == "near"
+
+
 def test_serve_hits_gated_on_depth():
     from courtlens.pipeline.rallies import serve_hits
 
@@ -183,3 +202,9 @@ def test_serve_box_call():
     assert call([feed, ret]) is None
     # a "bounce" with parallax-garbage coords is not a floor contact
     assert call([{**bounce, "court_x": 9.3, "court_y": 24.5}, ret]) is None
+    # an echo "hit" right after the serve cannot be the return (the ball
+    # has not even bounced): the real landing past it still decides
+    echo = {"frame": 105, "type": "hit"}
+    assert call([echo, {**bounce, "court_x": 7.5, "court_y": 14.0}, ret]) is True
+    # laterally impossible bounce (meters outside the walls) -> no call
+    assert call([{**bounce, "court_x": 16.4, "court_y": 14.0}, ret]) is None

@@ -117,6 +117,12 @@ SERVE_FEED_RADIUS_M = 3.0
 # A "bounce" whose court position is beyond the court by more than this is
 # an airborne kink misread (parallax), not a floor contact — no call.
 BOUNCE_SANE_M = 1.5
+# A padel serve must bounce before the receiver may touch it, so a "hit"
+# sooner than this after the serve cannot be the return — it is a
+# duplicate/junk echo of the serve contact. Measured on the GT matches
+# (task #70): such echoes truncated 18 serve windows whose landing bounce
+# WAS detected a few frames past the echo.
+SERVE_MIN_RETURN_S = 0.6
 
 
 def serve_box_call(
@@ -135,7 +141,8 @@ def serve_box_call(
     if feet is None or not box_from_net:
         return None
     nxt = next((ev["frame"] for ev in events
-                if ev["frame"] > serve_frame and ev["type"] == "hit"), None)
+                if ev["frame"] > serve_frame + SERVE_MIN_RETURN_S * fps
+                and ev["type"] == "hit"), None)
     hx, hy = feet
     bounce = None
     for ev in events:
@@ -160,6 +167,12 @@ def serve_box_call(
     bx, by = bounce["court_x"], bounce["court_y"]
     if not -BOUNCE_SANE_M <= by <= 2 * net_y + BOUNCE_SANE_M:
         return None  # airborne kink misread as a bounce — position is garbage
+    if box_x is not None and not (
+        box_x[0] - 2 * BOUNCE_SANE_M <= bx <= box_x[1] + 2 * BOUNCE_SANE_M
+    ):
+        # laterally impossible for a ball in play (outside the court walls
+        # by meters): parallax garbage, not an out-wide serve -> no call
+        return None
     # opposite side of the net
     if (by - net_y) * (hy - net_y) >= 0:
         return False
@@ -215,10 +228,24 @@ def _close(evs: list[dict], points: list, fps: float, net_y: float) -> dict | No
     while e + 1 < len(points) and e - end < margin and points[e + 1]:
         e += 1
 
+    # Double bounce: two floor bounces on the same side with no hit
+    # between (wall touches don't reset it — floor-glass-floor unreturned
+    # is still a double bounce) = that side failed to return. Graded on
+    # the GT matches (task #69): 9/15 game majorities vs 6/15 for the
+    # last-bounce rule alone; the last such occurrence in the rally wins.
     suggested = None
+    prev_side = None
     floor_bounces = [ev for ev in evs if ev["type"] == "floor_bounce"
                      and ev.get("court_y") is not None]
-    if floor_bounces:
+    for ev in evs:
+        if ev["type"] == "hit":
+            prev_side = None
+        elif ev["type"] == "floor_bounce" and ev.get("court_y") is not None:
+            side = "far" if ev["court_y"] > net_y else "near"
+            if prev_side == side:
+                suggested = {"near": "far", "far": "near"}[side]
+            prev_side = side
+    if suggested is None and floor_bounces:
         last = floor_bounces[-1]
         # ball died on this side -> that side lost
         suggested = "far" if last["court_y"] > net_y else "near"

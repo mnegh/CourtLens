@@ -165,6 +165,52 @@ def test_spectator_cluster_gets_no_pid():
     assert total == 4 * len(_walk(0, 300, 0, 0))  # interloper unlabeled
 
 
+def test_orphan_rescued_by_exclusion():
+    """A fragment with a noise-corrupted descriptor (vetoed against every
+    core) still attaches when exactly one core is frame-disjoint and
+    positionally continuous — identity forced by exclusion (task #71:
+    ~80 px far-half crops give noise-level descriptors)."""
+    descs = [_desc(i) for i in (0, 2, 4, 6)]
+    frag_obs = _walk(210, 300, 8.2, 16.2)
+    frames = _frames([
+        (_walk(0, 300, 2.0, 3.0), descs[0]),
+        (_walk(0, 300, 8.0, 3.0), descs[1]),
+        (_walk(0, 300, 2.0, 16.0), descs[2]),
+        (_walk(0, 150, 8.0, 16.0), descs[3]),  # far right player, lost
+        # ...reappears past MAX_GAP with a garbage descriptor: appearance
+        # alone would veto the attach to every core
+        (frag_obs, _desc(9)),
+    ])
+    _assign_identities(frames, NET_Y)
+    pids = _pids(frames)
+    frag = {(f, round(x, 4), round(y, 4)) for f, x, y in frag_obs}
+    owner = {(f, round(x, 4), round(y, 4))
+             for f, x, y in pids["far_b"]}
+    assert frag <= owner
+
+
+def test_orphan_rescued_across_end_change():
+    """After an end change, a player's far-side fragments are months of
+    court away from their core's last observation — a stale position must
+    not veto the exclusion attach (task #71, fdae886c end-change games)."""
+    descs = [_desc(i) for i in (0, 2, 4, 6)]
+    frag_obs = _walk(2202, 2400, 5.0, 16.5)
+    frames = _frames([
+        (_walk(0, 2400, 2.0, 3.0), descs[0]),     # near_a, whole clip
+        (_walk(0, 150, 8.0, 3.0), descs[1]),      # near_b, then ends change
+        (_walk(0, 2400, 2.0, 16.0), descs[2]),
+        (_walk(0, 2400, 8.0, 16.0), descs[3]),
+        # near_b now plays the far side; tiny crops -> garbage descriptor,
+        # and the core's nearest obs is ~70 s old on the other end
+        (frag_obs, _desc(9)),
+    ])
+    _assign_identities(frames, NET_Y)
+    pids = _pids(frames)
+    frag = {(f, round(x, 4), round(y, 4)) for f, x, y in frag_obs}
+    owner = {(f, round(x, 4), round(y, 4)) for f, x, y in pids["near_b"]}
+    assert frag <= owner
+
+
 def test_describe_and_distance_on_real_pixels():
     """Descriptor separates differently-dressed crops, matches same-dressed
     ones under a brightness change (H-S only)."""

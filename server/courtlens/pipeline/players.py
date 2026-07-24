@@ -230,6 +230,13 @@ GAP_CUT = 0.22       # max appearance distance to link two fragments
 GAP_MARGIN = 0.04    # appearance decisions must win by this margin
 RIVAL_MIN_OBS = 20   # smaller clusters have too noisy a mean to testify
 ATTACH_VETO = 0.30   # positional attach blocked above this distance
+# orphan rescue: the single frame-disjoint core must be REACHABLE from
+# its nearest observation — position only vetoes physically impossible
+# continuations. A 30-second-old observation says nothing (a player
+# crosses the whole court in ~5 s), which is exactly the end-change case:
+# the disjoint core last saw this person a game ago on the other end.
+RESCUE_MAX_POS_M = 2.0
+RESCUE_SPEED_MS = 2.0  # conservative sustained court speed
 
 
 def _assign_identities(frames: dict, net_y: float, stride: int = STRIDE) -> None:
@@ -383,6 +390,7 @@ def _assign_identities(frames: dict, net_y: float, stride: int = STRIDE) -> None
             remaining.append(i)
 
     # positional fallback, chronological, appearance as veto only
+    orphans = []
     for i in sorted(remaining, key=lambda i: obs[i][0][0]):
         f0, _, xy0 = obs[i][0]
         best = None
@@ -399,6 +407,35 @@ def _assign_identities(frames: dict, net_y: float, stride: int = STRIDE) -> None
                 best = (d_pos, p)
         if best is not None:
             absorb(best[1], i)
+        else:
+            orphans.append(i)
+
+    # Orphan rescue (task #71). Far-half crops (~80 px tall) give
+    # noise-level appearance descriptors, so a real player's fragment can
+    # be vetoed against its OWN core while every other core shares frames
+    # with it — orphaned even though its identity is forced by exclusion
+    # (fdae886c: 99% of unattached samples were far-half, and montages
+    # showed actual match players mid-rally). When exactly ONE core is
+    # frame-disjoint, exclusion outvotes the noisy veto — the fragment
+    # must start inside the reachability cone of that core's nearest
+    # observation. Two disjoint cores stay ambiguous. Samples run at
+    # SAMPLE_HZ real time, so frames-to-seconds uses stride * SAMPLE_HZ.
+    for i in orphans:
+        f0, _, xy0 = obs[i][0]
+        cands = []
+        for p in named:
+            if persons[p]["frames"] & fsets[i]:
+                continue
+            pobs = persons[p]["obs"]
+            k = min(range(len(pobs)), key=lambda k: abs(pobs[k][0] - f0))
+            kf, _, xy = pobs[k]
+            d_pos = float(np.hypot(xy[0] - xy0[0], xy[1] - xy0[1]))
+            dt_s = abs(kf - f0) / (stride * SAMPLE_HZ)
+            cands.append((d_pos, dt_s, p))
+        if len(cands) == 1 and cands[0][0] <= (
+            RESCUE_MAX_POS_M + RESCUE_SPEED_MS * cands[0][1]
+        ):
+            absorb(cands[0][2], i)
 
     for i, pid in pid_of.items():
         for f, pi, _xy in obs[i]:

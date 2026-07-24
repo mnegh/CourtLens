@@ -5,7 +5,12 @@ recover the spin class and a parallax-free speed."""
 import numpy as np
 import pytest
 
-from courtlens.pipeline.spin import _simulate, classify, fit_shot
+from courtlens.pipeline.spin import (
+    _simulate,
+    classify,
+    fit_shot,
+    lifter_applies,
+)
 from test_events import camera, project
 
 FPS = 60.0
@@ -52,6 +57,18 @@ def test_spin_with_pixel_noise():
     spin, _ = classify(fit["k_m"], fit["residual_px"])
     assert spin == "topspin"
     assert abs(fit["speed_ms"] - true_speed) / true_speed < 0.15
+
+
+def test_lifter_covers_rejected_anchored_fits():
+    """The anchored fit wins when it converges, but a rejected one must
+    not leave the shot with no 3D speed at all (task #72): a mistyped
+    event gives a parallax-displaced anchor and a truncated flight, and
+    the residual gate is where those shots died silently."""
+    anchor = {"kind": "floor", "xy": (5.0, 15.0), "t": 0.4}
+    assert lifter_applies(anchor, False) is True     # rejected -> rescue
+    assert lifter_applies(anchor, True) is False     # good anchor wins
+    assert lifter_applies(None, True) is True        # unanchored: lifter
+    assert lifter_applies(None, False) is True
 
 
 def test_garbage_input_rejected():
