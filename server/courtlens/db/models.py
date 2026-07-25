@@ -40,8 +40,19 @@ class Calibration(SQLModel, table=True):
 class Event(SQLModel, table=True):
     """A moment in the rally: racket hit, floor bounce, wall bounce.
 
-    Auto-detected rows are replaced on re-analysis; manual rows persist and
-    become training data for the future learned event classifier.
+    `source` is also the review state, and every value except "auto" is a
+    training row for the event classifier:
+      auto       detector output; replaced on every re-analysis
+      manual     human-created, or an auto event a human re-typed
+      confirmed  auto event a human endorsed as correct
+      rejected   auto event a human says did not happen — kept as a
+                 NEGATIVE row, excluded from every consumer, and it
+                 suppresses re-detection at that frame
+
+    Anything a human touched survives re-analysis (see
+    pipeline/events.suppress_reviewed), so a reviewed clip stays reviewed.
+    Consumers must read events through db.clip_events(), never a bare
+    select, or rejected rows leak back in as real events.
     """
 
     id: str = Field(default_factory=_id, primary_key=True)
@@ -49,7 +60,7 @@ class Event(SQLModel, table=True):
     frame: int
     type: str  # hit | floor_bounce | wall_bounce
     confidence: float = 1.0
-    source: str = "auto"  # auto | manual
+    source: str = "auto"  # auto | manual | confirmed | rejected
     player: str | None = None  # near | far (side attribution for hits)
     # persistent identity of the hitter (near_a/near_b/far_a/far_b) when
     # the nearest detection carries one — see pipeline/players.py

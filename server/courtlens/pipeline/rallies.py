@@ -18,7 +18,7 @@ from typing import Callable
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.db import session
+from courtlens.db import clip_events, session
 from courtlens.db.models import Event, Rally
 
 QUIET_GAP_S = 2.0  # no ball & no events for this long ends a rally
@@ -262,7 +262,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             {"frame": ev.frame, "type": ev.type,
              "court_x": ev.court_x, "court_y": ev.court_y}
             for ev in s.exec(
-                select(Event).where(Event.clip_id == clip_id).order_by(Event.frame)
+                clip_events(clip_id)
             )
         ]
     net_y = 10.0
@@ -323,9 +323,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     with session() as s:
         hits = []
         for ev in s.exec(
-            select(Event).where(
-                Event.clip_id == clip_id, Event.type == "hit"
-            ).order_by(Event.frame)
+            clip_events(clip_id).where(Event.type == "hit")
         ):
             feet = hitter_feet(
                 ev.frame, ev.player_id, ev.player, pframes, stride,

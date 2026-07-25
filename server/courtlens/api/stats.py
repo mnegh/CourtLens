@@ -7,7 +7,7 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.court.spec import get_spec
-from courtlens.db import session
+from courtlens.db import clip_events, session
 from courtlens.db.models import Calibration, Clip, Event, Shot
 
 router = APIRouter(prefix="/api", tags=["stats"])
@@ -94,7 +94,7 @@ def clip_stats(clip_id: str) -> dict:
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
-        events = list(s.exec(select(Event).where(Event.clip_id == clip_id)))
+        events = list(s.exec(clip_events(clip_id)))
         clip = s.get(Clip, clip_id)
     if cal is None:
         raise HTTPException(409, "calibrate the clip first")

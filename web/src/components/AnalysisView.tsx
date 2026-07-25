@@ -10,6 +10,7 @@ import {
   Job,
   PlacementGrid,
   PlayersData,
+  ReviewData,
   ShotData,
   SpeedSummary,
   TrackData,
@@ -382,6 +383,226 @@ function MatchStats({
   );
 }
 
+/* ---------------- review queue ---------------- */
+
+const TYPE_LABEL: Record<string, string> = {
+  hit: "hit",
+  floor_bounce: "floor bounce",
+  wall_bounce: "wall bounce",
+};
+
+/** Physics-flagged events, one decision at a time.
+ *
+ * Every decision is a training row (see pipeline/review.py for why the
+ * queue is rule-driven and not confidence-driven), so the fast path is the
+ * keyboard: Y confirm, X reject, 1/2/3 re-type, N skip, J/K move. */
+function ReviewQueue({
+  clipId,
+  fps,
+  reloadKey,
+  onSeek,
+  onReviewed,
+}: {
+  clipId: string;
+  fps: number;
+  reloadKey: number;
+  onSeek: (frame: number) => void;
+  onReviewed: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<ReviewData | null>(null);
+  const [i, setI] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .reviewQueue(clipId)
+      .then((d) => {
+        setData(d);
+        setI(0);
+      })
+      .catch(() => setData(null));
+  }, [clipId, reloadKey]);
+
+  const flags = data?.flags ?? [];
+  const cur = flags[Math.min(i, flags.length - 1)] ?? null;
+  const curId = cur?.event_id;
+
+  useEffect(() => {
+    if (open && cur) onSeek(cur.frame);
+    // seek on item change only — not on every parent re-render
+  }, [open, curId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const resolve = useCallback(
+    async (fn: () => Promise<unknown>) => {
+      if (!cur || busy) return;
+      setBusy(true);
+      setError(null);
+      try {
+        await fn();
+        setData((d) =>
+          d
+            ? {
+                ...d,
+                flags: d.flags.filter((f) => f.event_id !== cur.event_id),
+                reviewed: d.reviewed + 1,
+              }
+            : d,
+        );
+        onReviewed();
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [cur, busy, onReviewed],
+  );
+
+  const move = useCallback(
+    (d: number) => setI((v) => Math.max(0, Math.min(v + d, flags.length - 1))),
+    [flags.length],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      if (!cur) return;
+      const k = e.key.toLowerCase();
+      const retype = { "1": "hit", "2": "floor_bounce", "3": "wall_bounce" }[
+        e.key
+      ];
+      if (k === "y") resolve(() => api.confirmEvent(cur.event_id));
+      else if (k === "x") resolve(() => api.rejectEvent(cur.event_id));
+      else if (retype && cur)
+        resolve(() => api.updateEvent(cur.event_id, { type: retype }));
+      else if (k === "n") move(1);
+      else if (k === "j") move(1);
+      else if (k === "k") move(-1);
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, cur, resolve, move]);
+
+  const done = data ? data.reviewed : 0;
+  return (
+    <section className="section" data-screen-label="Review queue">
+      <div className="editor-head" onClick={() => setOpen(!open)}>
+        <span className="chev">{open ? "▾" : "▸"}</span>
+        <h2 className="section-title">REVIEW QUEUE</h2>
+        <span className="section-sub num">
+          {flags.length} flagged · {done} labelled
+        </span>
+        <div className="spacer" />
+        {flags.length === 0 && data && (
+          <span className="chip">nothing to review</span>
+        )}
+      </div>
+      {open && data && (
+        <div className="editor-body">
+          {error && <p className="error-text">{error}</p>}
+          <div className="review-counts">
+            {Object.entries(data.counts).map(([reason, n]) => (
+              <span className="chip" key={reason} title={data.reasons[reason]}>
+                {reason.replace(/_/g, " ")} {n}
+              </span>
+            ))}
+          </div>
+          {cur ? (
+            <>
+              <div className="review-current">
+                <span className="num">f {cur.frame}</span>
+                <span className={`btn-event ${cur.type.split("_")[0]}`}>
+                  {TYPE_LABEL[cur.type]}
+                </span>
+                <span className="review-reason">
+                  {data.reasons[cur.reason] ?? cur.reason}
+                </span>
+                <span className="section-sub">{cur.detail}</span>
+                <span className="time num">{fmtTime(cur.frame, fps)}</span>
+              </div>
+              <div className="editor-add-row">
+                <button
+                  className="btn-event"
+                  disabled={busy}
+                  onClick={() => resolve(() => api.confirmEvent(cur.event_id))}
+                >
+                  ✓ correct (Y)
+                </button>
+                <button
+                  className="btn-event"
+                  disabled={busy}
+                  onClick={() => resolve(() => api.rejectEvent(cur.event_id))}
+                >
+                  ✕ didn't happen (X)
+                </button>
+                {(["hit", "floor_bounce", "wall_bounce"] as const).map(
+                  (t, n) =>
+                    t !== cur.type && (
+                      <button
+                        key={t}
+                        className={`btn-event ${t.split("_")[0]}`}
+                        disabled={busy}
+                        onClick={() =>
+                          resolve(() =>
+                            api.updateEvent(cur.event_id, { type: t }),
+                          )
+                        }
+                      >
+                        → {TYPE_LABEL[t]} ({n + 1})
+                      </button>
+                    ),
+                )}
+                <div className="spacer" />
+                <button className="btn-event" onClick={() => move(1)}>
+                  skip (N)
+                </button>
+              </div>
+              <div className="editor-list">
+                {flags.slice(Math.max(0, i - 2), i + 8).map((f) => (
+                  <div
+                    className={`editor-row${
+                      f.event_id === cur.event_id ? " review-sel" : ""
+                    }`}
+                    key={f.event_id}
+                  >
+                    <button
+                      className="f num"
+                      onClick={() => {
+                        const at = flags.findIndex(
+                          (g) => g.event_id === f.event_id,
+                        );
+                        if (at >= 0) setI(at);
+                      }}
+                    >
+                      f {f.frame}
+                    </button>
+                    <span>{TYPE_LABEL[f.type]}</span>
+                    <span className="section-sub">
+                      {f.reason.replace(/_/g, " ")}
+                    </span>
+                    <span className="time num">{fmtTime(f.frame, fps)}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <p className="section-sub">
+              No flagged events left on this clip — every physics violation
+              has a human decision on it.
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 /* ---------------- event editor ---------------- */
 
 function EventEditor({
@@ -473,20 +694,44 @@ function EventEditor({
                     </span>
                   </span>
                   <span>
-                    {e.source === "manual" ? (
-                      <span className="src-manual">MANUAL</span>
-                    ) : (
+                    {e.source === "auto" ? (
                       <span className="src-auto">auto</span>
+                    ) : (
+                      <span className="src-manual">
+                        {e.source.toUpperCase()}
+                      </span>
                     )}
                   </span>
                   <span className="time num">{fmtTime(e.frame, fps)}</span>
-                  <button
-                    className="del"
-                    title="Delete event"
-                    onClick={() => act(() => api.deleteEvent(e.id))}
-                  >
-                    ✕
-                  </button>
+                  {e.source === "manual" ? (
+                    <button
+                      className="del"
+                      title="Delete this manual event"
+                      onClick={() => act(() => api.deleteEvent(e.id))}
+                    >
+                      ✕
+                    </button>
+                  ) : (
+                    // rejecting keeps the row as a negative training example
+                    // and stops re-analysis re-creating it
+                    <button
+                      className="del"
+                      title={
+                        e.source === "rejected"
+                          ? "Rejected — click to restore as a confirmed event"
+                          : "Reject: this event did not happen"
+                      }
+                      onClick={() =>
+                        act(() =>
+                          e.source === "rejected"
+                            ? api.confirmEvent(e.id)
+                            : api.rejectEvent(e.id),
+                        )
+                      }
+                    >
+                      {e.source === "rejected" ? "↺" : "✕"}
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -1004,6 +1249,21 @@ export default function AnalysisView({
             </div>
           )}
         </section>
+
+        {/* ============ REVIEW QUEUE ============ */}
+        {track && (
+          <ReviewQueue
+            clipId={clip.id}
+            fps={fps}
+            reloadKey={artVer}
+            onSeek={seek}
+            onReviewed={() => {
+              setDirty(true);
+              api.listEvents(clip.id).then(setEvents);
+              api.listShots(clip.id).then(setShots);
+            }}
+          />
+        )}
 
         {/* ============ EVENT EDITOR ============ */}
         {track && (

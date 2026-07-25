@@ -17,8 +17,8 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.court.calibrate import CourtMapper
-from courtlens.db import session
-from courtlens.db.models import Calibration, Event, Shot
+from courtlens.db import clip_events, session
+from courtlens.db.models import Calibration, Shot
 
 POST_HIT_SKIP = 1  # frames after contact to skip (racket blur / direction settle)
 POST_HIT_WINDOW = 7  # frames used for the fit
@@ -34,6 +34,13 @@ MAX_PLAUSIBLE_KMH = 220.0
 # Below this the track is not following a just-hit ball (stuck on a distractor
 # or a stationary interpolation) — no shot leaves the racket this slow.
 MIN_PLAUSIBLE_KMH = 5.0
+# Shot columns written by LATER stages (infer_spin, classify_strokes,
+# segment_rallies). compute_shots rebuilds its rows from the events, so it
+# carries these across for hits that survive rather than resetting them.
+CARRIED_FIELDS = (
+    "speed_kmh_3d", "spin", "spin_confidence", "net_clearance_m",
+    "is_serve", "serve_in_box", "stroke", "stroke_confidence",
+)
 
 
 # NOTE: the post-hit window deliberately ignores segment boundaries — racket
@@ -63,9 +70,7 @@ def compute_shots(clip_id: str) -> int:
             mapper = CourtMapper(json.loads(cal.result_json))
         all_events = list(
             s.exec(
-                select(Event)
-                .where(Event.clip_id == clip_id)
-                .order_by(Event.frame)
+                clip_events(clip_id)
             )
         )
     hits = [ev for ev in all_events if ev.type == "hit"]
@@ -129,9 +134,20 @@ def compute_shots(clip_id: str) -> int:
         )
 
     with session() as s:
+        # Fields later stages own, carried across the rebuild for hits that
+        # survive it. compute_shots runs on every single event edit, so
+        # without this one review click strips the clip of its stroke
+        # labels, serve flags and 3D speeds — and the review queue's own
+        # serve rules go quiet because is_serve is gone.
+        keep = {
+            old.hit_frame: {f: getattr(old, f) for f in CARRIED_FIELDS}
+            for old in s.exec(select(Shot).where(Shot.clip_id == clip_id))
+        }
         for old in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
             s.delete(old)
         for shot in shots:
+            for field, value in keep.get(shot.hit_frame, {}).items():
+                setattr(shot, field, value)
             s.add(shot)
         s.commit()
     return len(shots)

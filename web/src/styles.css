@@ -1188,6 +1188,37 @@ h2.section-title {
   color: var(--error);
 }
 
+/* review queue */
+.review-counts {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.review-current {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-2);
+}
+.review-reason {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.editor-row.review-sel {
+  outline: 1px solid var(--accent);
+}
+.btn-event:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* rail: stats */
 .stat-grid {
   display: grid;

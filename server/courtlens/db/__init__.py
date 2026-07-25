@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from courtlens.config import DB_PATH, ensure_dirs
 from courtlens.db import models as models  # noqa: F401  (register tables)
@@ -56,3 +56,20 @@ def init_db() -> None:
 def session():
     with Session(engine) as s:
         yield s
+
+
+# Review states that describe something that actually happened. "rejected"
+# rows stay in the table as negative training data, so every consumer of
+# events must go through clip_events() rather than selecting Event directly.
+REAL_SOURCES = ("auto", "manual", "confirmed")
+
+
+def clip_events(clip_id: str):
+    """Ordered real events for a clip (rejected rows are labels, not events)."""
+    from courtlens.db.models import Event
+
+    return (
+        select(Event)
+        .where(Event.clip_id == clip_id, Event.source.in_(REAL_SOURCES))  # type: ignore[attr-defined]
+        .order_by(Event.frame)  # type: ignore[attr-defined]
+    )

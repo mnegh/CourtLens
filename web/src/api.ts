@@ -80,9 +80,26 @@ export interface EventData {
   frame: number;
   type: "hit" | "floor_bounce" | "wall_bounce";
   confidence: number;
-  source: "auto" | "manual";
+  // review state; everything but "auto" is a training row (see db/models.py)
+  source: "auto" | "manual" | "confirmed" | "rejected";
   court_x: number | null;
   court_y: number | null;
+}
+
+export interface ReviewFlag {
+  event_id: string;
+  frame: number;
+  type: "hit" | "floor_bounce" | "wall_bounce";
+  reason: string;
+  detail: string;
+}
+
+export interface ReviewData {
+  flags: ReviewFlag[];
+  counts: Record<string, number>;
+  reasons: Record<string, string>;
+  reviewed: number;
+  total: number;
 }
 
 export interface ShotData {
@@ -241,6 +258,16 @@ export const api = {
     }).then((r) => json<EventData>(r)),
   deleteEvent: (eventId: string) =>
     fetch(`/api/events/${eventId}`, { method: "DELETE" }),
+  confirmEvent: (eventId: string) =>
+    fetch(`/api/events/${eventId}/confirm`, { method: "POST" }).then((r) =>
+      json<EventData>(r),
+    ),
+  rejectEvent: (eventId: string) =>
+    fetch(`/api/events/${eventId}/reject`, { method: "POST" }).then((r) =>
+      json<EventData>(r),
+    ),
+  reviewQueue: (id: string) =>
+    fetch(`/api/clips/${id}/events/review`).then((r) => json<ReviewData>(r)),
   listShots: (id: string) =>
     fetch(`/api/clips/${id}/shots`).then((r) => json<ShotData[]>(r)),
   getStats: (id: string) =>

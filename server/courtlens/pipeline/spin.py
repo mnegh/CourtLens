@@ -27,8 +27,8 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.court.calibrate import CourtMapper
-from courtlens.db import session
-from courtlens.db.models import Calibration, Event, Shot
+from courtlens.db import clip_events, session
+from courtlens.db.models import Calibration, Shot
 
 G = 9.81
 K_DRAG = 0.018  # 0.5*rho*Cd*A/m for a padel/tennis ball, 1/m
@@ -269,7 +269,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         ).first()
         events = list(
             s.exec(
-                select(Event).where(Event.clip_id == clip_id).order_by(Event.frame)
+                clip_events(clip_id)
             )
         )
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))

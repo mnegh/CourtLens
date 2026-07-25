@@ -7,8 +7,8 @@ import numpy as np
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.db import session
-from courtlens.db.models import Event, Rally, Shot
+from courtlens.db import clip_events, session
+from courtlens.db.models import Rally, Shot
 from courtlens.court.spec import get_spec
 from courtlens.effects.impact import ImpactDrawer
 from courtlens.effects.minimap_pip import MinimapPip
@@ -25,7 +25,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     points = track["points"]
 
     with session() as s:
-        events = list(s.exec(select(Event).where(Event.clip_id == clip_id)))
+        events = list(s.exec(clip_events(clip_id)))
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
         rallies = list(
             s.exec(

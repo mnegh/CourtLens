@@ -32,6 +32,7 @@ from courtlens.db import session
 from courtlens.db.models import Calibration, Event
 from courtlens.pipeline.speed import compute_shots
 
+REVIEW_TOL = 4  # frames: a human-reviewed moment owns this neighbourhood
 V_SMOOTH = 2  # frames each side for velocity averaging
 REFINE_WINDOW = 6  # frames each side searched for the true trajectory vertex
 REFINE_FIT = 5  # frames each side of a candidate vertex used for line fits
@@ -379,6 +380,26 @@ def fuse_audio(
             ev["confidence"] = min(1.0, ev["confidence"] + boost)
 
 
+def suppress_reviewed(
+    events: list[dict], reviewed_frames, tol: int = REVIEW_TOL
+) -> list[dict]:
+    """Drop auto events that land on a human-reviewed moment.
+
+    A reviewed row (confirmed, re-typed, or rejected) owns its
+    neighbourhood: without this, re-analysis re-creates the very event the
+    human rejected, or duplicates the one they confirmed. The tolerance
+    covers refine_kink_frame nudging an event a frame or two.
+    """
+    if not reviewed_frames:
+        return events
+    frames = sorted(reviewed_frames)
+    idx = np.array(frames)
+    return [
+        ev for ev in events
+        if np.min(np.abs(idx - ev["frame"])) > tol
+    ]
+
+
 def drop_handling_touches(
     events: list[dict], points: list, width: float, fps: float
 ) -> tuple[list[dict], int]:
@@ -639,13 +660,25 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     on_progress(0.7)
 
     with session() as s:
+        reviewed = [
+            ev.frame for ev in s.exec(
+                select(Event).where(
+                    Event.clip_id == clip_id, Event.source != "auto"
+                )
+            )
+        ]
         for old in s.exec(
             select(Event).where(Event.clip_id == clip_id, Event.source == "auto")
         ):
             s.delete(old)
-        for ev in events:
+        kept = suppress_reviewed(events, reviewed)
+        for ev in kept:
             s.add(Event(clip_id=clip_id, source="auto", **ev))
         s.commit()
+    if len(kept) != len(events):
+        print(f"[detect_events] {clip_id}: {len(events) - len(kept)} auto "
+              f"events suppressed by {len(reviewed)} reviewed frames")
+    events = kept
 
     n_shots = compute_shots(clip_id)
     on_progress(1.0)
