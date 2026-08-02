@@ -11,30 +11,45 @@ tracking never needs the GPU again.
 """
 
 import json
+import os
 from typing import Callable
 
 import cv2
 
 from courtlens.config import WEIGHTS_DIR, clip_dir
-from courtlens.models_ml.wasb import FRAMES_IN, SCORE_THRESHOLD, BallDetector
+from courtlens.models_ml.wasb import (
+    FRAMES_IN, SCORE_THRESHOLD, BallDetector, OrtBallDetector,
+)
 
 # fine-tuned multi-sport weights (train_ball.py) win over the tennis pretrain
 WEIGHTS_FINETUNED = WEIGHTS_DIR / "wasb_ball.pt"
 WEIGHTS = WEIGHTS_DIR / "wasb_tennis.pth.tar"
+WEIGHTS_ONNX = WEIGHTS_DIR / "wasb_ball.onnx"
 BATCH_WINDOWS = 8
 
 _detector: BallDetector | None = None
 
 
 def _get_detector() -> BallDetector:
+    """Torch by default; COURTLENS_BALL_BACKEND=ort runs the exported ONNX
+    graph through ONNX Runtime instead (the P6 edge path — detection
+    parity graded by scripts/export_onnx.py, which also creates the
+    artifact)."""
     global _detector
     if _detector is None:
-        weights = WEIGHTS_FINETUNED if WEIGHTS_FINETUNED.exists() else WEIGHTS
-        if not weights.exists():
-            raise RuntimeError(
-                f"ball weights missing at {weights} — run scripts/download_weights.py"
-            )
-        _detector = BallDetector(weights)
+        if os.environ.get("COURTLENS_BALL_BACKEND") == "ort":
+            if not WEIGHTS_ONNX.exists():
+                raise RuntimeError(
+                    f"{WEIGHTS_ONNX} missing — run scripts/export_onnx.py"
+                )
+            _detector = OrtBallDetector(WEIGHTS_ONNX)
+        else:
+            weights = WEIGHTS_FINETUNED if WEIGHTS_FINETUNED.exists() else WEIGHTS
+            if not weights.exists():
+                raise RuntimeError(
+                    f"ball weights missing at {weights} — run scripts/download_weights.py"
+                )
+            _detector = BallDetector(weights)
     return _detector
 
 

@@ -108,7 +108,16 @@ class BallDetector:
             chans.append(torch.from_numpy(rgb).permute(2, 0, 1))
         return torch.cat(chans, dim=0).unsqueeze(0)
 
-    @torch.no_grad()
+    def _heatmaps(self, batch: torch.Tensor) -> np.ndarray:
+        """B x 9 x H x W input batch -> B x 3 x H x W sigmoid heatmaps.
+
+        The one backend-specific method: everything either side of it
+        (preprocess, blob extraction, coordinate scaling) is shared with
+        OrtBallDetector below."""
+        with torch.no_grad():
+            out = self.model(batch.to(self.device))[0]  # scale 0
+            return torch.sigmoid(out).cpu().numpy()
+
     def detect_windows(
         self, windows: list[list[np.ndarray]], src_size: tuple[int, int]
     ) -> list[list[tuple[float, float, float]]]:
@@ -117,9 +126,8 @@ class BallDetector:
 
         src_size: (width, height) of the original frames.
         """
-        batch = torch.cat([self.preprocess(w) for w in windows]).to(self.device)
-        out = self.model(batch)[0]  # scale 0 -> B x 3 x INP_H x INP_W
-        hms = torch.sigmoid(out).cpu().numpy()
+        batch = torch.cat([self.preprocess(w) for w in windows])
+        hms = self._heatmaps(batch)
         sx, sy = src_size[0] / INP_W, src_size[1] / INP_H
         results: list[list[tuple[float, float, float]]] = []
         for b in range(hms.shape[0]):
@@ -128,3 +136,32 @@ class BallDetector:
                     [(x * sx, y * sy, s) for x, y, s in _blobs(hms[b, c])]
                 )
         return results
+
+
+class OrtBallDetector(BallDetector):
+    """Same detector, ONNX Runtime backend (CPU execution provider).
+
+    The edge deployment path (P6): the .onnx artifact from
+    scripts/export_onnx.py carries the whole forward pass including
+    sigmoid, so only _heatmaps changes. Detection parity vs the torch
+    backend is graded by that script (120/120 identical on real frames,
+    PROGRESS 2026-08-02). Preprocessing still routes through torch
+    tensors for code-sharing; a torch-free edge build would rewrite
+    preprocess() in numpy — the arithmetic is identical.
+    """
+
+    def __init__(self, onnx_path: Path):
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        # all graph fusions on; single intra-op pool sized by ORT
+        opts.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+        self.sess = ort.InferenceSession(
+            str(onnx_path), sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+
+    def _heatmaps(self, batch: torch.Tensor) -> np.ndarray:
+        return self.sess.run(None, {"frames": batch.numpy()})[0]
