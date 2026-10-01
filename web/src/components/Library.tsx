@@ -54,14 +54,16 @@ function ClipCard({
 
   const byStage = lastJobPerStage(jobs);
   const busy = jobs.some((j) => j.status === "pending" || j.status === "running" || j.status === "cancelling");
-  const failedJob = jobs.find((j) => j.status === "error");
+  const failedJob = jobs.find((j) => j.status === "error" && j.stage !== "reconstruct_trajectory");
+  const comparison = jobs.find((j) => j.stage === "reconstruct_trajectory" &&
+    ["pending", "running", "cancelling"].includes(j.status));
   const analyzed = byStage.has("detect_ball");
   const needsAnalysis = clip.status === "ready" && !analyzed && !busy;
 
   let chip: { cls: string; label: string };
   if (clip.status === "error" || (failedJob && !busy))
     chip = { cls: "error", label: "ERROR" };
-  else if (busy) chip = { cls: "analyzing", label: "ANALYZING" };
+  else if (busy) chip = { cls: "analyzing", label: comparison ? "COMPARING" : "ANALYZING" };
   else if (clip.status === "ingesting") chip = { cls: "ingesting", label: "INGESTING" };
   else if (clip.status === "uploaded") chip = { cls: "uploaded", label: "UPLOADED" };
   else if (needsAnalysis) chip = { cls: "uploaded", label: "UPLOADED" };
@@ -79,8 +81,8 @@ function ClipCard({
       runningIdx = i;
     }
   });
-  const overallPct = Math.round((overall / STAGES.length) * 100);
-  const summary =
+  const overallPct = Math.round((comparison ? comparison.progress : overall / STAGES.length) * 100);
+  const summary = comparison ? `Trajectory comparison · ${comparison.status}` :
     runningIdx >= 0
       ? `Stage ${runningIdx + 1} of ${STAGES.length} — ${STAGES[runningIdx][1].toLowerCase()}`
       : "Queued…";

@@ -223,12 +223,36 @@ export interface HighlightsManifest {
   montage: { file: string; rallies: number[] } | null;
 }
 
+export interface TrajectoryComparisonData {
+  mode: "comparison_only";
+  shots: {
+    frame: number | null;
+    t: number;
+    speed_kmh: number | null;
+    baseline_kmh: number | null;
+    method: string;
+    reference: string;
+    observed_points: number;
+    reason: string | null;
+    synthetic_error_band_kmh: [number, number] | null;
+  }[];
+  model_sha256: string;
+  calibration_id: string;
+  model_metadata: Record<string, unknown>;
+}
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
 }
 
 export const api = {
+  compareTrajectory: (id: string) =>
+    fetch(`/api/clips/${id}/trajectory/comparison`, { method: "POST" }).then((r) => json<Job>(r)),
+  getTrajectoryComparison: (id: string) =>
+    fetch(`/api/clips/${id}/trajectory/comparison`).then((r) =>
+      r.status === 404 ? null : json<TrajectoryComparisonData>(r)),
+  trajectoryUrl: (id: string) => `/api/clips/${id}/trajectory`,
   listClips: () => fetch("/api/clips").then((r) => json<Clip[]>(r)),
   getClip: (id: string) => fetch(`/api/clips/${id}`).then((r) => json<Clip>(r)),
   clipJobs: (id: string) =>

@@ -17,6 +17,7 @@ import {
 } from "../api";
 import CourtCard from "./CourtCard";
 import ScoreRallies from "./ScoreRallies";
+import TrajectoryComparison from "./TrajectoryComparison";
 import {
   confTier,
   FAR_COLOR,
@@ -1306,6 +1307,7 @@ export default function AnalysisView({
           refresh={artVer}
         />
         <HighlightsCard clipId={clip.id} jobs={jobs} onJobStarted={onJobStarted} />
+        <TrajectoryComparison clipId={clip.id} jobs={jobs} onJobStarted={onJobStarted} onSeek={seek} />
         <QualityNote cal={cal} shots={shots} />
       </div>
     </div>
