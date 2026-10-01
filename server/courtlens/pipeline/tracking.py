@@ -106,7 +106,139 @@ def suppress_static_runs(detections: list, fscale: int = 1) -> tuple[list, list]
     return out, dropped
 
 
-def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
+def _reversal_path(cands, frame, points, velocity, best, scale, fscale):
+    """Validate a short strong outgoing sequence connected to the last ball.
+
+    A constant-velocity gate can reject the ball immediately after a strike
+    while accepting a weak racket/reflection blob. Only consecutive real
+    candidates may rescue that turn; future positions are never fabricated.
+    Callers supply a single camera-cut span.
+    """
+    count = 3*fscale
+    if frame < 3 or frame+count > len(cands) or (best is not None and best[2] >= .7):
+        return None
+    if any(points[g] is None for g in range(frame-3, frame)):
+        return None
+    incoming = np.asarray(points[frame-1])-points[frame-3]
+    if np.linalg.norm(incoming) < 6*scale/fscale:
+        return None
+    # The anchor must itself be a strong detection, not a faint distractor.
+    if not any(c[2] >= .8 and np.linalg.norm(np.asarray(c[:2])-points[frame-1]) < .01
+               for c in cands[frame-1]):
+        return None
+    rows = cands[frame:frame+count]
+    if any(not row or row[0][2] < .85 for row in rows):
+        return None
+    xy = np.asarray([row[0][:2] for row in rows])
+    time = np.arange(1, count+1)
+    design = np.column_stack([np.ones(count), time])
+    intercept, outgoing = np.linalg.lstsq(design, xy, rcond=None)[0]
+    if (np.max(np.linalg.norm(design@np.vstack([intercept, outgoing])-xy, axis=1)) > 5*scale
+            or np.linalg.norm(intercept-points[frame-1]) > 12*scale
+            or not 3*scale/fscale <= np.linalg.norm(outgoing) <= 120*scale/fscale):
+        return None
+    cosine = float(np.dot(incoming, outgoing)/(np.linalg.norm(incoming)*np.linalg.norm(outgoing)))
+    if cosine > np.cos(np.deg2rad(45)):
+        return None
+    # A second plausible outgoing blob makes identity ambiguous.
+    for i, row in enumerate(rows):
+        if any(c[2] >= .7 and np.linalg.norm(np.asarray(c[:2])-xy[i]) > 12*scale
+               and np.linalg.norm(np.asarray(c[:2])-(points[frame-1]+velocity*(i+1))) <= BASE_GATE_PX*scale
+               for c in row[1:]):
+            return None
+    return xy[0], outgoing, list(range(frame, frame+count))
+
+
+def _acceleration_path(cands, frame, points, best, scale, fscale):
+    """Recover a strong observed launch that accelerates beyond the local gate.
+
+    A rebound and a subsequent racket strike can have similar image directions.
+    A turn-only rescue misses that launch. Require a strong anchor, a weak local
+    alternative, and a coherent outgoing sequence extrapolating to the anchor.
+    Only actual detector candidates are returned; fitted positions are not used.
+    """
+    count = 5*fscale
+    if (frame < 3 or frame+count > len(cands) or best is None
+            or best[2] >= .35 or any(points[g] is None for g in range(frame-3, frame))):
+        return None
+    anchor = points[frame-1]
+    if not any(c[2] >= .85 and np.linalg.norm(np.asarray(c[:2])-anchor) < .01
+               for c in cands[frame-1]):
+        return None
+    rows = cands[frame:frame+count]
+    if any(not row or row[0][2] < .75 for row in rows) or rows[0][0][2] < .9:
+        return None
+    xy = np.asarray([row[0][:2] for row in rows])
+    t = np.arange(1, count+1)/fscale
+    design = np.column_stack([np.ones(count), t, t*t])
+    coef = np.linalg.lstsq(design, xy, rcond=None)[0]
+    incoming = (np.asarray(anchor)-points[frame-3])*fscale/2
+    outgoing = coef[1]
+    ni, no = np.linalg.norm(incoming), np.linalg.norm(outgoing)
+    if (np.max(np.linalg.norm(design@coef-xy, axis=1)) > 12*scale
+            or np.linalg.norm(coef[0]-anchor) > 20*scale
+            or ni < 4*scale or not 40*scale <= no <= 120*scale
+            or no < 2.5*ni
+            or np.dot(incoming, outgoing) <= 0
+            or np.linalg.norm(xy[0]-best[1]) < 20*scale):
+        return None
+    # A second strong nearby path makes the association ambiguous.
+    if any(any(c[2] >= .7 and np.linalg.norm(np.asarray(c[:2])-xy[i]) > 12*scale
+               and np.linalg.norm(np.asarray(c[:2])-anchor) < 120*scale
+               for c in row[1:]) for i,row in enumerate(rows)):
+        return None
+    return xy[0], (coef[1]+2*coef[2]/fscale)/fscale, list(range(frame,frame+count))
+
+
+def _curved_launch_path(cands, frame, points, best, scale, fscale):
+    """Prefer a persistent outgoing branch over a transient racket-area blob.
+
+    Fast flight toward the far court curves substantially in image space. Fit
+    the observed outgoing candidates and test whether their path meets the
+    incoming path between adjacent frames, rather than forcing the impact onto
+    the previous observation. This is association evidence, not a 3D trajectory
+    or an inserted contact/ball position.
+    """
+    count = 7*fscale
+    if (frame < 3 or frame+count > len(cands) or best is None or best[2] >= .7
+            or any(points[g] is None for g in range(frame-3,frame))):
+        return None
+    anchor = np.asarray(points[frame-1])
+    if not any(c[2] >= .85 and np.linalg.norm(np.asarray(c[:2])-anchor) < .01
+               for c in cands[frame-1]):
+        return None
+    rows = cands[frame:frame+count]
+    if any(not row or row[0][2] < .8 for row in rows) or rows[0][0][2] < .85:
+        return None
+    xy = np.asarray([row[0][:2] for row in rows])
+    t = np.arange(1,count+1)/fscale
+    design = np.column_stack([np.ones(count),t,t*t])
+    coef = np.linalg.lstsq(design,xy,rcond=None)[0]
+    incoming = (anchor-points[frame-3])*fscale/2
+    ni = np.linalg.norm(incoming)
+    outgoing = coef[1]
+    no = np.linalg.norm(outgoing)
+    # Impact may occur between the last accepted frame and the next observation.
+    contact_t = np.linspace(0,1/fscale,33)
+    predicted_in = anchor+contact_t[:,None]*incoming
+    predicted_out = coef[0]+contact_t[:,None]*coef[1]+contact_t[:,None]**2*coef[2]
+    miss = np.min(np.linalg.norm(predicted_out-predicted_in,axis=1))
+    if (np.max(np.linalg.norm(design@coef-xy,axis=1)) > 8*scale
+            or miss > 10*scale or ni < 4*scale
+            or not 40*scale <= no <= 140*scale or no < 2.5*ni
+            or np.dot(incoming,outgoing)/(ni*no) > np.cos(np.deg2rad(45))
+            or np.linalg.norm(xy[0]-best[1]) < 30*scale):
+        return None
+    # The initially competing racket blob must cease to be a strong nearby
+    # branch. Persistent ambiguity is not resolved by choosing the top score.
+    if any(any(c[2] >= .7 and np.linalg.norm(np.asarray(c[:2])-xy[i]) > 12*scale
+               and np.linalg.norm(np.asarray(c[:2])-anchor) < 120*scale
+               for c in row[1:]) for i,row in enumerate(rows) if i >= 3*fscale):
+        return None
+    return xy[0], (coef[1]+2*coef[2]/fscale)/fscale, list(range(frame,frame+count))
+
+
+def _associate(cands: list, width: int, fscale: int = 1, association_audit=None) -> tuple[list, list]:
     """Prediction-gated association over per-frame candidate lists.
 
     cands: per frame, a list of (x, y, score) sorted by score desc (may be
@@ -132,6 +264,7 @@ def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
     last_p = None
     vel = np.zeros(2)
     pending: list[tuple[int, np.ndarray]] = []  # rejected-but-consistent run
+    challenger: list[tuple[int, np.ndarray]] = []
 
     def close_segment(end_f: int) -> None:
         nonlocal seg_start
@@ -143,13 +276,14 @@ def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
         seg_start = None
 
     def seed(f: int, p: np.ndarray) -> None:
-        nonlocal seg_start, seg_count, last_f, last_p, vel, pending
+        nonlocal seg_start, seg_count, last_f, last_p, vel, pending, challenger
         seg_start = f
         seg_count = 1
         out[f] = p
         last_f, last_p = f, p
         vel = np.zeros(2)
         pending = []
+        challenger = []
 
     for f in range(n):
         cs = cands[f]
@@ -172,7 +306,9 @@ def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
             continue
 
         predicted = last_p + vel * gap
-        gate = base_gate + gate_pf * (gap - 1)
+        # A new track has no velocity yet. Allow the second observation to
+        # establish fast motion instead of repeatedly losing launch frames.
+        gate = base_gate * (2 if seg_count == 1 else 1) + gate_pf * (gap - 1)
         # A standalone-strength detection inside the gate always beats a faint
         # blob, even one closer to the prediction — the EMA prediction lags a
         # fast ball, and picking by raw distance lets ghost blobs steal the
@@ -183,14 +319,64 @@ def _associate(cands: list, width: int, fscale: int = 1) -> tuple[list, list]:
             p = np.array(c[:2])
             d = float(np.linalg.norm(p - predicted))
             if c[2] > SCORE_STANDALONE:
-                if d <= gate and (best is None or d < best[0]):
-                    best = (d, p)
+                if d <= gate and (best is None or
+                        (c[2] > best[2] if seg_count == 1 else d < best[0])):
+                    best = (d, p, c[2])
             elif (seg_count >= MIN_TRACK_FOR_LOW
                     and d <= gate * LOW_GATE_FRAC
                     and (best_faint is None or d < best_faint[0])):
-                best_faint = (d, p)
+                best_faint = (d, p, c[2])
         if best is None:
             best = best_faint
+
+        reversal = (_reversal_path(cands, f, out, vel, best, scale, fscale)
+                    if gap == 1 and seg_count >= 3 else None)
+        reason = 'strong_observed_reversal_sequence'
+        if reversal is None and gap == 1 and seg_count >= 3:
+            reversal = _acceleration_path(cands, f, out, best, scale, fscale)
+            reason = 'strong_observed_acceleration_sequence'
+        if reversal is None and gap == 1 and seg_count >= 3:
+            reversal = _curved_launch_path(cands, f, out, best, scale, fscale)
+            reason = 'persistent_observed_curved_launch'
+        if reversal is not None:
+            p, outgoing, support = reversal
+            if best is None or np.linalg.norm(p-best[1]) > 1*scale:
+                out[f] = p
+                last_f, last_p, vel = f, p, outgoing
+                seg_count += 1
+                pending, challenger = [], []
+                if association_audit is not None:
+                    association_audit.append(dict(frame=f, anchor_frame=f-1,
+                        observed_support_frames=support, reason=reason,
+                        previous_choice=None if best is None else best[1].tolist(),
+                        selected_point=p.tolist()))
+                continue
+
+        # A slowly drifting distractor can keep winning the local gate while
+        # a strong moving ball appears elsewhere. Require three consecutive,
+        # consistent high-confidence observations before changing identity.
+        # The switch is a segment boundary, never a flight between the balls.
+        if (best is not None and high is not None and cs[0][2] >= .8
+                and best[2] < .65 and np.linalg.norm(high - best[1]) > 2 * base_gate
+                and np.linalg.norm(vel) < 2 * STATIC_RUN_PX / fscale):
+            if (challenger and f == challenger[-1][0] + 1
+                    and np.linalg.norm(high - challenger[-1][1]) <= 2 * base_gate):
+                challenger.append((f, high))
+            else:
+                challenger = [(f, high)]
+            if len(challenger) >= NEW_SEG_CONSISTENT:
+                displacement = np.linalg.norm(challenger[-1][1] - challenger[0][1])
+                if displacement > 8 * scale:
+                    close_segment(challenger[0][0] - 1)
+                    seg_start, seg_count = challenger[0][0], len(challenger)
+                    for pf, pp in challenger:
+                        out[pf] = pp
+                    last_f, last_p = challenger[-1]
+                    vel = (challenger[-1][1] - challenger[0][1]) / (len(challenger) - 1)
+                    pending, challenger = [], []
+                    continue
+        else:
+            challenger = []
 
         if best is not None:
             p = best[1]
@@ -271,6 +457,122 @@ def _cut_static_runs(points: list, segments: list, fscale: int = 1) -> list:
                         points[g] = None
             span_start, prev = f, f
     return new_segments
+
+
+def _recover_before_segments(points, segments, candidates, width, fscale, breaks):
+    """Use established outgoing motion to resolve the last few contact frames.
+
+    This is a short backward gate over actual candidates, not interpolation.
+    Join adjacent spans only when recovered detections establish continuity;
+    never cross an explicit video cut.
+    """
+    gate = BASE_GATE_PX * width / 1920.0 * .6
+    covered = {f for s, e in segments for f in range(s, e+1)}
+    recovered = set()
+    for s, e in segments:
+        anchors = [f for f in range(s, min(e+1, s+4*fscale)) if points[f] is not None]
+        if len(anchors) < 3:
+            continue
+        velocity, residual = _fit_velocity(points, anchors)
+        if residual > 8 * width/1920.:
+            continue
+        for f in range(s-1, max(-1, s-3*fscale-1), -1):
+            if any(f < cut <= s for cut in breaks):
+                break
+            predicted = points[s] + velocity*(f-s)
+            eligible = [c for c in candidates[f] if c[2] >= .65
+                        and np.linalg.norm(np.asarray(c[:2])-predicted) <= gate]
+            if not eligible:
+                break
+            best = min(eligible, key=lambda c: np.linalg.norm(np.asarray(c[:2])-predicted))
+            replacement = np.asarray(best[:2])
+            if f in covered and (points[f] is None or
+                    np.linalg.norm(points[f]-predicted) > np.linalg.norm(replacement-predicted)+gate*.4):
+                points[f] = replacement
+                recovered.add(f)
+    split = []
+    for s, e in segments:
+        start = s
+        for f in range(s+1, e+1):
+            if (f in recovered and f-1 not in recovered and points[f-1] is not None
+                    and np.linalg.norm(points[f]-points[f-1]) > gate/.6*2):
+                split.append([start, f-1])
+                start = f
+        split.append([start, e])
+    joined = []
+    for s, e in split:
+        if (joined and joined[-1][1] == s-1 and s-1 in recovered
+                and s not in breaks and points[s-2] is not None
+                and np.linalg.norm(points[s] - (2*points[s-1]-points[s-2])) <= gate):
+            joined[-1][1] = e
+        else:
+            joined.append([s, e])
+    return joined
+
+
+def _join_occluded_launches(points, segments, candidates, width, fscale, breaks, audit):
+    """Join a rising preparation to a persistent launch across a weak blob.
+
+    A brief racket occlusion can leave a weak detection on the racket before
+    the fast ball is reacquired. Require the outgoing curve to meet the last
+    strong incoming observation's path. Discard the weak observation; neither
+    the intersection nor interpolation becomes an accepted ball observation.
+    """
+    joined = []
+    scale = width / 1920.
+    count = 7*fscale
+    for start, end in segments:
+        result = None
+        if joined and joined[-1][1] == start-1:
+            first, _ = joined[-1]
+            anchor = start-2
+            left = list(range(anchor-2*fscale, anchor+1))
+            right = list(range(start, start+count))
+            support = left+right
+            if (left[0] >= first and right[-1] <= end
+                    and not any(anchor < cut <= right[-1] for cut in breaks)
+                    and candidates[start-1] and candidates[start-1][0][2] < .7
+                    and all(points[g] is not None and candidates[g]
+                            and candidates[g][0][2] >= .85
+                            and np.linalg.norm(points[g]-np.asarray(candidates[g][0][:2])) < .01
+                            for g in support)):
+                incoming = (points[anchor]-points[left[0]])/2
+                ni = np.linalg.norm(incoming)
+                t = (np.asarray(right)-anchor)/fscale
+                design = np.column_stack([np.ones(count), t, t*t])
+                xy = np.asarray([points[g] for g in right])
+                coef = np.linalg.lstsq(design, xy, rcond=None)[0]
+                no = np.linalg.norm(coef[1])
+                times = np.linspace(0, 2/fscale, 65)
+                before = points[anchor]+times[:, None]*incoming
+                after = coef[0]+times[:, None]*coef[1]+times[:, None]**2*coef[2]
+                misses = np.linalg.norm(after-before, axis=1)
+                best = int(np.argmin(misses))
+                residual = float(np.max(np.linalg.norm(design@coef-xy, axis=1)))
+                competing = any(c[2] >= .7
+                    and np.linalg.norm(np.asarray(c[:2])-points[g]) > 12*scale
+                    and np.linalg.norm(np.asarray(c[:2])-points[anchor]) < 120*scale
+                    for g in right[3*fscale:] for c in candidates[g][1:])
+                if (incoming[1] < 0 and abs(incoming[0]) <= abs(incoming[1])
+                        and ni >= 4*scale and 40*scale <= no <= 180*scale
+                        and no >= 2.5*ni and residual <= 8*scale
+                        and misses[best] <= 8*scale and not competing
+                        and 0 < best < len(times)-1):
+                    result = dict(frame=start, anchor_frame=anchor,
+                        observed_support_frames=support,
+                        discarded_frames=[start-1],
+                        reason='observed_launch_across_weak_occlusion',
+                        contact_frame_estimate=float(anchor+times[best]*fscale),
+                        intersection_miss_px=float(misses[best]),
+                        outgoing_max_residual_px=residual)
+        if result is None:
+            joined.append([start, end])
+        else:
+            points[start-1] = None
+            joined[-1][1] = end
+            if audit is not None:
+                audit.append(result)
+    return joined
 
 
 def _fit_velocity(points: list, frames: list) -> tuple[np.ndarray, float]:
@@ -437,8 +739,55 @@ def _normalize_candidates(detections: list) -> list:
     return out
 
 
+def suppress_persistent_candidates(candidates, width, fps, break_frames=()):
+    """Remove locally persistent stationary blobs, including lower-ranked ones.
+
+    Evidence must cover at least 0.48 seconds with at least that many frames'
+    observations. Each cluster stays within five scaled pixels of its first
+    location; following its last point would mistakenly accept slow drift as
+    stationary. Short missed detections are allowed, but camera cuts reset all
+    evidence. Only actual members of the stationary run are removed, not that
+    image location for the rest of the video.
+    """
+    radius = 5.*width/1920.
+    minimum = max(8, int(np.ceil(.48*fps)))
+    max_gap = max(1, int(np.ceil(.12*fps)))
+    cuts = set(break_frames or ())
+    active, dropped = [], set()
+
+    def finish(cluster):
+        members = cluster['members']
+        if len(members) >= minimum and members[-1][0]-members[0][0] >= .48*fps:
+            dropped.update(members)
+
+    for frame, blobs in enumerate(candidates):
+        keep = []
+        for cluster in active:
+            if frame in cuts or frame-cluster['members'][-1][0] > max_gap:
+                finish(cluster)
+            else:
+                keep.append(cluster)
+        active = keep
+        used = set()
+        for index, blob in enumerate(blobs):
+            point = np.asarray(blob[:2])
+            matches = [(float(np.linalg.norm(point-cluster['origin'])), j)
+                       for j,cluster in enumerate(active) if j not in used]
+            distance, match = min(matches, default=(float('inf'), -1))
+            if distance <= radius:
+                active[match]['members'].append((frame,index)); used.add(match)
+            else:
+                active.append({'origin': point, 'members': [(frame,index)]})
+                used.add(len(active)-1)
+    for cluster in active:
+        finish(cluster)
+    return [[c for index,c in enumerate(blobs) if (frame,index) not in dropped]
+            for frame,blobs in enumerate(candidates)], len(dropped)
+
+
 def build_track(
-    detections: list, width: int, fps: float
+    detections: list, width: int, fps: float, break_frames: list[int] | None = None,
+    association_audit: list | None = None,
 ) -> tuple[list, list, list, list]:
     """Core logic, separated from file I/O for testability.
 
@@ -449,7 +798,24 @@ def build_track(
     bounce/hit signatures it looks for.
     """
     fscale = max(1, round(float(fps or REF_FPS) / REF_FPS))
-    points, segments = _associate(_normalize_candidates(detections), width, fscale)
+    cands = _normalize_candidates(detections)
+    cands, _ = suppress_persistent_candidates(cands, width, fps, break_frames)
+    cuts = sorted(set([0, len(cands)] + [int(f) for f in (break_frames or []) if 0 < f < len(cands)]))
+    points, segments = [], []
+    for start, stop in zip(cuts, cuts[1:]):
+        audit = []
+        part, spans = _associate(cands[start:stop], width, fscale, audit)
+        if association_audit is not None:
+            for row in audit:
+                row['frame'] += start
+                row['anchor_frame'] += start
+                row['observed_support_frames'] = [g+start for g in row['observed_support_frames']]
+                association_audit.append(row)
+        points.extend(part)
+        segments.extend([[s+start, e+start] for s, e in spans])
+    segments = _recover_before_segments(points, segments, cands, width, fscale, cuts[1:-1])
+    segments = _join_occluded_launches(points, segments, cands, width, fscale,
+                                      cuts[1:-1], association_audit)
     segments = _cut_static_runs(points, segments, fscale)
     accepted = [p is not None for p in points]
     _interpolate(points, segments, width, fscale)
@@ -543,23 +909,18 @@ def apply_play_mask(detections: list, mask: np.ndarray) -> tuple[list, int]:
     return filtered, dropped
 
 
-def _filter_candidates(
-    cands: list, mask: np.ndarray | None, blacklist: list
-) -> list:
-    """Drop candidates outside the play mask or near a static-distractor
-    position (spare balls emit faint blobs on frames the top-1 filter never
-    saw)."""
-    bl = np.array(blacklist, dtype=np.float64).reshape(-1, 2)
+def _filter_candidates(cands: list, mask: np.ndarray | None) -> list:
+    """Apply court geometry; temporal stationary filtering happens in build_track.
+
+    Never blacklist a pixel for the entire video because a spare ball occupied
+    it earlier. A moving match ball can legitimately cross that location.
+    """
     out = []
     for frame_cands in cands:
         kept = []
         for c in frame_cands:
             x, y = float(c[0]), float(c[1])
             if mask is not None and not _in_mask(mask, x, y):
-                continue
-            # 2*STATIC_RUN_PX here is a spatial radius around a known
-            # distractor position, not a per-frame speed — no fps scaling
-            if len(bl) and np.hypot(bl[:, 0] - x, bl[:, 1] - y).min() < 2 * STATIC_RUN_PX:
                 continue
             kept.append(c)
         out.append(kept)
@@ -570,23 +931,29 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     raw = json.loads((cdir / "ball_raw.json").read_text())
     mask = play_area_mask(clip_id, raw["width"], raw["height"])
-    if mask is not None:
-        raw["detections"], n_dropped = apply_play_mask(raw["detections"], mask)
-        print(f"[build_track] {clip_id}: play-area mask dropped {n_dropped} detections")
-    raw["detections"], static_pos = suppress_static_runs(
-        raw["detections"], max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS))
-    )
-    if static_pos:
-        print(f"[build_track] {clip_id}: static-run filter dropped "
-              f"{len(static_pos)} detections")
     cands = raw.get("candidates")
     if cands is not None:
-        cands = _filter_candidates(cands, mask, static_pos)
+        cands = _filter_candidates(cands, mask)
     else:  # legacy artifact without candidate blobs
         cands = raw["detections"]
+        if mask is not None:
+            cands, _ = apply_play_mask(cands, mask)
+        cands, _ = suppress_static_runs(
+            cands, max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS)))
     on_progress(0.1)
+    break_frames = list(raw.get('break_frames', []))
+    cut_audit = []
+    cut_status = 'unavailable_source_or_poses'
+    if (cdir/'players.json').exists() and (cdir/'video.mp4').exists():
+        from courtlens.pipeline.cuts import detect_temporal_cuts
+        players = json.loads((cdir/'players.json').read_text())
+        detected, cut_audit = detect_temporal_cuts(
+            cdir/'video.mp4', players, raw['fps'], raw['width'], raw['height'])
+        break_frames = sorted(set(break_frames) | set(detected))
+        cut_status = 'evaluated'
+    association_audit = []
     points, segments, accepted, points_raw = build_track(
-        cands, raw["width"], raw["fps"]
+        cands, raw["width"], raw["fps"], break_frames, association_audit
     )
 
     def ser(pts: list) -> list:
@@ -604,9 +971,14 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 "points_raw": ser(points_raw),
                 "segments": segments,
                 "accepted": accepted,
+                "break_frames": break_frames,
+                "cut_detection": {"status": cut_status, "proposals": cut_audit},
+                "association_audit": association_audit,
             }
         )
     )
+    (cdir / "event_context.json").unlink(missing_ok=True)
+    (cdir / "service_speed_context.json").unlink(missing_ok=True)
     on_progress(1.0)
     print(f"[build_track] {clip_id}: {len(segments)} segments")
     return {}

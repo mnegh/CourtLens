@@ -42,10 +42,16 @@ def _refresh_shots(clip_id, on_progress):
     return {}
 
 
+def _reconstruct_trajectory(clip_id, on_progress):
+    from courtlens.pipeline.trajectory import run
+    return run(clip_id, on_progress)
+
+
 # stage name -> callable(clip_id, on_progress) -> metadata dict for the Clip row
 STAGES = {
     "ingest": ingest.run,
     "refresh_shots": _refresh_shots,
+    "reconstruct_trajectory": _reconstruct_trajectory,
     "detect_ball": _detect_ball,
     "detect_players": players.run,
     "build_track": tracking.run,
@@ -200,7 +206,7 @@ def _run_job(job: Job) -> None:
                 current.error = None if cancelled else str(e)[:2000]
                 current.updated_at = datetime.now(timezone.utc)
                 s.add(current)
-                if clip is not None:
+                if clip is not None and job.stage != "reconstruct_trajectory":
                     clip.status = "ready" if cancelled and job.stage != "ingest" else "error"
                     s.add(clip)
             s.commit()

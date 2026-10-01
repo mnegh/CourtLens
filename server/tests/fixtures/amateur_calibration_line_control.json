@@ -1,0 +1,90 @@
+{
+  "points": {
+    "service_nl": [
+      34.0,
+      697.0
+    ],
+    "service_nr": [
+      1907.0,
+      678.0
+    ],
+    "t_near": [
+      964.0,
+      690.0
+    ],
+    "net_l": [
+      635.0,
+      526.0
+    ],
+    "net_r": [
+      1322.0,
+      511.0
+    ],
+    "post_top_l": [
+      629.0,
+      461.0
+    ],
+    "post_top_r": [
+      1328.0,
+      448.0
+    ]
+  },
+  "lines": [
+    {
+      "id": "near_service_floor",
+      "start_key": "service_nl",
+      "end_key": "service_nr",
+      "points_px": [
+        [
+          150,
+          695.0
+        ],
+        [
+          250,
+          694.5
+        ],
+        [
+          350,
+          693.5
+        ],
+        [
+          450,
+          692.5
+        ],
+        [
+          800,
+          689.5
+        ],
+        [
+          1100,
+          687.0
+        ],
+        [
+          1250,
+          685.5
+        ],
+        [
+          1400,
+          683.5
+        ],
+        [
+          1550,
+          681.5
+        ],
+        [
+          1700,
+          679.5
+        ],
+        [
+          1780,
+          678.5
+        ]
+      ],
+      "tolerance_px": 2.0,
+      "status": "accepted",
+      "note": "Color-assisted white paint centers checked against original source crops across the unobstructed near service line. No metric position along the line is assigned."
+    }
+  ],
+  "source_package_id": "c170e73fad08_00010800_00010999",
+  "note": "Seven existing coarse reviewed landmarks and eleven fresh line observations. Geometry remains underconstrained; line refinement must abstain."
+}

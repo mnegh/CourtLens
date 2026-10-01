@@ -7,7 +7,7 @@ manual edits). Without a calibration only px/s is reported.
 
 Honest limits (surfaced via confidence + the UI): the homography assumes the
 ball is on the ground plane; a ball 1-2 m high projects with parallax error,
-so absolute speeds carry ±10-25% error. Relative comparisons are much safer.
+so km/h values remain approximate; there is no measured absolute-error band.
 """
 
 import json
@@ -19,6 +19,7 @@ from courtlens.config import clip_dir
 from courtlens.court.calibrate import CourtMapper
 from courtlens.db import clip_events, session
 from courtlens.db.models import Calibration, Shot
+from courtlens.pipeline.track_clock import track_timestamps
 
 POST_HIT_SKIP = 1  # frames after contact to skip (racket blur / direction settle)
 POST_HIT_WINDOW = 7  # frames used for the fit
@@ -34,9 +35,9 @@ MAX_PLAUSIBLE_KMH = 220.0
 # Below this the track is not following a just-hit ball (stuck on a distractor
 # or a stationary interpolation) — no shot leaves the racket this slow.
 MIN_PLAUSIBLE_KMH = 5.0
-# NOTE: the post-hit window deliberately ignores segment boundaries — racket
-# contact usually occludes the ball for a frame or two, splitting the track
-# exactly at the hit. The window is bounded by the NEXT EVENT instead.
+# The post-hit window may start in the outgoing segment after an occluded
+# contact, but never combines different segments or treats filled points as
+# independent observations. The next event also bounds the flight.
 
 
 def compute_shots(clip_id: str) -> int:
@@ -51,8 +52,11 @@ def compute_shots(clip_id: str) -> int:
     # the velocity fit averages the jitter out itself
     points = track.get("points_raw") or track["points"]
     fps = track["fps"]
+    times = track_timestamps(track, len(points))
 
     mapper = None
+    calibration_result = None
+    sport = None
     net_y = 10.0
     pdata_path = cdir / "players.json"
     pdata = json.loads(pdata_path.read_text()) if pdata_path.exists() else {}
@@ -64,8 +68,10 @@ def compute_shots(clip_id: str) -> int:
         ).first()
         if cal:
             from courtlens.court.spec import get_spec
-            net_y = get_spec(cal.sport).length / 2
-            mapper = CourtMapper(json.loads(cal.result_json))
+            sport = cal.sport
+            calibration_result = json.loads(cal.result_json)
+            net_y = get_spec(sport).length / 2
+            mapper = CourtMapper(calibration_result)
         all_events = list(
             s.exec(
                 clip_events(clip_id)
@@ -102,16 +108,32 @@ def compute_shots(clip_id: str) -> int:
 
     shots = []
     for hit in hits:
-        f0 = hit.frame + skip
-        f1 = hit.frame + skip + window
+        if not 0 <= hit.frame < len(times):
+            continue
+        # Preserve the tuned CFR durations, using elapsed time for explicit
+        # clocks so a delayed frame cannot stretch the outgoing fit window.
+        start = times[hit.frame]+skip/fps
+        end = times[hit.frame]+(skip+window)/fps
+        f0 = int(np.searchsorted(times, start-1e-8))
+        f1 = int(np.searchsorted(times, end+1e-8, side='right'))-1
         next_ev = next((f for f in event_frames if f > hit.frame + 2), None)
         if next_ev is not None:
             f1 = min(f1, next_ev)
+        next_cut = next((f for f in sorted(track.get("break_frames", [])) if f > hit.frame), None)
+        if next_cut is not None:
+            f1 = min(f1, next_cut-1)
         frames = [f for f in range(f0, f1 + 1) if 0 <= f < len(points) and points[f]]
+        # Occlusion may end at a new outgoing segment. Once that flight
+        # starts, never combine it with another ball identity in the fit.
+        if frames and track.get("segments"):
+            span = next(((s, e) for s, e in track["segments"] if s <= frames[0] <= e), None)
+            frames = [f for f in frames if span and span[0] <= f <= span[1]]
+        if track.get("accepted") is not None:
+            frames = [f for f in frames if track["accepted"][f]]
         if len(frames) < MIN_FIT_FRAMES:
             continue
         px = np.array([points[f] for f in frames])
-        ts = np.array(frames, dtype=np.float64) / fps
+        ts = times[frames]
 
         def fit_speed(coords: np.ndarray) -> tuple[float, float]:
             """Linear velocity fit per axis -> (|velocity|, r2).
@@ -152,6 +174,9 @@ def compute_shots(clip_id: str) -> int:
             )
         )
 
+    from courtlens.pipeline.service_speed import update_service_speeds
+    update_service_speeds(cdir, track, all_events, shots,
+                         calibration_result, sport)
     with session() as s:
         for old in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
             s.delete(old)

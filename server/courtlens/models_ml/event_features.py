@@ -56,9 +56,11 @@ def window_features(
 
     pre = vs[:WINDOW]
     post = vs[WINDOW:]
-    with np.errstate(invalid="ignore"):
-        pre_m = np.nanmean(pre, axis=0)
-        post_m = np.nanmean(post, axis=0)
+    def mean_observed(values):
+        count = np.isfinite(values).sum(axis=0)
+        return np.divide(np.nansum(values, axis=0), count,
+                         out=np.full(3, np.nan), where=count > 0)
+    pre_m, post_m = mean_observed(pre), mean_observed(post)
     aggregates = post_m - pre_m  # (dvx, dvy, dspeed)
 
     # direction change right at the center

@@ -58,16 +58,21 @@ WASB_CFG = {
 }
 
 
-def _blobs(hm: np.ndarray) -> list[tuple[float, float, float]]:
+def _blobs(hm: np.ndarray, *, threshold: float = CANDIDATE_THRESHOLD,
+           max_candidates: int = MAX_CANDIDATES) -> list[tuple[float, float, float]]:
     """Heatmap-weighted centroids of connected components above the candidate
-    threshold, as (x, y, peak) sorted by peak desc, at most MAX_CANDIDATES.
+    threshold, as (x, y, peak) sorted by peak desc. Optional threshold and
+    candidate limit support offline availability probes; production defaults
+    remain CANDIDATE_THRESHOLD and MAX_CANDIDATES.
 
     peak (the component's max heatmap value, in [0, 1]) is the confidence:
     >= SCORE_THRESHOLD is a standalone detection, below that the blob is only
     trusted when it matches the tracker's trajectory prediction."""
-    if hm.max() <= CANDIDATE_THRESHOLD:
+    if not 0 <= threshold <= 1 or max_candidates < 1:
+        raise ValueError('invalid candidate threshold or limit')
+    if hm.max() <= threshold:
         return []
-    _, hm_th = cv2.threshold(hm, CANDIDATE_THRESHOLD, 1, cv2.THRESH_BINARY)
+    _, hm_th = cv2.threshold(hm, threshold, 1, cv2.THRESH_BINARY)
     n_labels, labels = cv2.connectedComponents(hm_th.astype(np.uint8))
     out = []
     for m in range(1, n_labels):
@@ -77,7 +82,7 @@ def _blobs(hm: np.ndarray) -> list[tuple[float, float, float]]:
         y = float((ys * ws).sum() / ws.sum())
         out.append((x, y, float(ws.max())))
     out.sort(key=lambda b: b[2], reverse=True)
-    return out[:MAX_CANDIDATES]
+    return out[:max_candidates]
 
 
 def _best_blob(hm: np.ndarray) -> tuple[float, float, float] | None:

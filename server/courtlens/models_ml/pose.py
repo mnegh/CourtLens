@@ -8,8 +8,8 @@ every crop to min-side 800 — ~5x slower, OOM-prone). Small far-player crops
 are exactly where stroke classification was failing; see
 scripts/eval_pose_small.py for the benchmark.
 
-Keypoint scores are calibrated 0-1 (KeypointRCNN emitted unbounded logits) —
-consumers threshold at MIN_KP_SCORE/MIN_SCORE = 0.3.
+Keypoint scores are raw heatmap peaks, not calibrated probabilities; strong
+peaks can exceed 1. Consumers threshold at MIN_KP_SCORE/MIN_SCORE = 0.3.
 """
 
 import cv2
@@ -86,7 +86,7 @@ class PoseEstimator:
 
     @torch.no_grad()
     def estimate(self, frames_bgr: list[np.ndarray]) -> list[np.ndarray | None]:
-        """Per crop: 17x3 (x, y, score in [0, 1]) in crop pixels, or None.
+        """Per crop: 17x3 (x, y, raw heatmap peak) in crop pixels, or None.
 
         Each crop is assumed to frame one player (detector box + margin); the
         whole crop is the box prompt — costs ~1 PCK point vs an exact box.

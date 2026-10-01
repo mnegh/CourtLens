@@ -45,8 +45,8 @@ THETIS_GROUPS = {
     "smash": "serve",
 }
 
-# ViTPose scores are calibrated 0-1; GT visibility rows use 0/1/2 so this
-# threshold keeps labeled joints (vis >= 1) and drops unlabeled (0) either way
+# ViTPose scores are raw heatmap peaks and may exceed 1. GT visibility rows
+# use 0/1/2; this threshold keeps labeled joints and drops unlabeled ones.
 MIN_KP_SCORE = 0.3  # below -> NaN
 
 

@@ -29,15 +29,15 @@ from courtlens.config import clip_dir
 from courtlens.court.calibrate import CourtMapper
 from courtlens.db import clip_events, session
 from courtlens.db.models import Calibration, Shot
+from courtlens.pipeline.track_clock import track_timestamps
 
 G = 9.81
 K_DRAG = 0.018  # 0.5*rho*Cd*A/m for a padel/tennis ball, 1/m
 SPIN_THRESHOLD = 0.005  # |k_m| below this is "flat"
 MIN_FIT_FRAMES = 8  # at REF_FPS: rejects flight arcs under ~0.27 s
 MAX_RESIDUAL_PX = 6.0  # mean reprojection error above this -> unknown
-# The minimum arc is a duration, tuned at ~30 fps: 8 frames at 50 fps is
-# only 0.16 s of flight — too little gravity/Magnus curvature for the
-# physics fit — so scale by round(fps/REF_FPS) to keep it ~constant time.
+# Require both eight genuine observations and at least 8/30 seconds of flight;
+# a count alone admits much shorter arcs at high frame rates.
 REF_FPS = 30.0
 BALL_R = 0.033  # m
 # Hard-anchor weight, px of residual per meter of 3D anchor miss. The
@@ -46,6 +46,54 @@ BALL_R = 0.033  # m
 # the soft z-prior only dampens; the weight budgets ~15 cm of slop
 # (+-1-frame bounce timing) at the scale of pixel noise.
 W_ANCHOR = 40.0
+
+
+def flight_observations(track, hit_frame, next_frame):
+    """Genuine outgoing observations from one identity, before the next contact.
+
+    A launch hidden for up to 0.12 seconds may start a new segment. Camera cuts
+    end support even during that gap. The returned anchor frame is usable only
+    when genuinely observed in that same segment. Missing observation metadata
+    requires rebuilding tracking, rather than fitting interpolated evidence.
+    """
+    from courtlens.pipeline.trajectory import observation_spans
+
+    points = track.get('points_raw') or track['points']
+    accepted = track.get('accepted')
+    fps = float(track['fps'])
+    if (accepted is None or len(accepted) != len(points) or 'segments' not in track
+            or not np.isfinite(fps) or fps <= 0):
+        return [], None
+    times = track_timestamps(track, len(points))
+    if not 0 <= hit_frame < len(times):
+        return [], None
+    # Keep the CFR window's nominal duration, including its rounded final
+    # sample, but do not let a delayed frame extend that elapsed duration.
+    duration = int(np.ceil(40/REF_FPS*fps))/fps
+    end = int(np.searchsorted(times, times[hit_frame]+duration+1e-8, side='right'))-1
+    if next_frame is not None:
+        end = min(end, next_frame-1)
+    cuts = [f for f in track.get('break_frames', []) if f > hit_frame]
+    if cuts:
+        end = min(end, min(cuts)-1)
+    spans = observation_spans(track, len(points))
+    for first, last in spans:
+        if last <= hit_frame:
+            continue
+        if first > end or times[first]-times[hit_frame] > .12+1e-8:
+            break
+        frames = [f for f in range(max(first, hit_frame+1), min(last, end)+1)
+                  if accepted[f] and points[f] is not None and np.isfinite(points[f]).all()]
+        # Never jump over an established outgoing segment to find a longer arc.
+        if not frames or times[frames[0]]-times[hit_frame] > .12+1e-8:
+            return [], None
+        anchor = (next_frame if next_frame is not None and first <= next_frame <= last
+                  and next_frame < len(points) and times[next_frame]-times[hit_frame] <= 40/REF_FPS+1e-8
+                  and not any(hit_frame < cut <= next_frame for cut in cuts)
+                  and accepted[next_frame] and points[next_frame] is not None
+                  and np.isfinite(points[next_frame]).all() else None)
+        return frames, anchor
+    return [], None
 
 
 def _simulate(p0: np.ndarray, v0: np.ndarray, k_m: float, n: int, dt: float) -> np.ndarray:
@@ -84,22 +132,41 @@ def fit_shot(
     v0_guess: np.ndarray,
     frame_offsets: list | None = None,
     anchor: dict | None = None,
+    time_offsets_s: list | None = None,
 ) -> dict | None:
     """Fit 3D trajectory to Nx2 image points. Returns fit dict or None.
 
     frame_offsets: frame index of each observation relative to the first
     (defaults to consecutive) — keeps the physics timeline honest across
-    tracking dropouts. anchor: optional hard 3D constraint at time t
+    tracking dropouts. time_offsets_s, when supplied, replaces frame_offsets
+    with actual seconds relative to the first observation. Physics positions
+    are interpolated on the integration grid; observations are never filled.
+    anchor: optional hard 3D constraint at time t
     seconds after the first observation:
       {"kind": "floor", "xy": (x, y), "t": ...}   ball at (x, y, BALL_R)
       {"kind": "wall", "normal": .., "origin": .., "t": ...}  ball on plane
     """
     n = len(img_pts)
+    if not np.isfinite(fps) or fps <= 0 or n < 2:
+        return None
     dt = 1.0 / fps
-    offs = np.array(
-        frame_offsets if frame_offsets is not None else range(n), dtype=int
-    )
-    n_sim = int(offs.max()) + 1
+    if time_offsets_s is not None:
+        times = np.asarray(time_offsets_s, dtype=float)
+        if (times.shape != (n,) or not np.isfinite(times).all()
+                or times[0] != 0 or np.any(np.diff(times) <= 0)):
+            return None
+        positions = times/dt
+        nearest = np.rint(positions)
+        positions = np.where(np.abs(positions-nearest) < 1e-8, nearest, positions)
+        offs = np.floor(positions).astype(int)
+        fractions = positions-offs
+        n_sim = int(np.ceil(positions[-1]))+1
+    else:
+        offs = np.array(frame_offsets if frame_offsets is not None else range(n), dtype=int)
+        if offs.shape != (n,) or offs[0] != 0 or np.any(np.diff(offs) <= 0):
+            return None
+        fractions = np.zeros(n)
+        n_sim = int(offs.max())+1
     a_frac = a_i0 = 0
     if anchor is not None:
         ta = anchor["t"] / dt
@@ -118,7 +185,9 @@ def fit_shot(
     def residuals(x):
         p0, v0, k_m = x[:3], x[3:6], x[6]
         pts3 = _simulate(p0, v0, k_m, n_sim, dt)
-        proj, _ = cv2.projectPoints(pts3[offs], rv, tv, k, dist)
+        sampled = ((1-fractions[:, None])*pts3[offs]
+                   + fractions[:, None]*pts3[np.minimum(offs+1, n_sim-1)])
+        proj, _ = cv2.projectPoints(sampled, rv, tv, k, dist)
         r = (proj.reshape(-1, 2) - img_pts).ravel()
         # Soft prior: contact height near racket height. Depth along the view
         # ray trades off against speed almost freely under pixel noise
@@ -173,7 +242,7 @@ def fit_shot(
         "speed_ms": float(np.linalg.norm(v0)),
         "p0": p0.tolist(),
         "v0": v0.tolist(),
-        "n": n,
+        "n": int(np.ceil(positions[-1]))+1 if time_offsets_s is not None else int(offs.max())+1,
         "dt": dt,
     }
 
@@ -261,7 +330,8 @@ def lifter_applies(anchor: dict | None, fit_accepted: bool) -> bool:
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
-    points, fps = track["points"], track["fps"]
+    points, fps = track.get("points_raw") or track["points"], track["fps"]
+    times = track_timestamps(track, len(points))
 
     with session() as s:
         cal = s.exec(
@@ -290,7 +360,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 np.array(res["rvec"]),
                 np.array(res["tvec"]),
             )
+    from courtlens.pipeline.service_speed import update_service_speeds
+    managed_services = update_service_speeds(cdir, track, events, shots,
+        json.loads(cal.result_json) if cal else None, cal.sport if cal else None)
     if pose is None:
+        if managed_services:
+            with session() as s:
+                for shot in shots:
+                    if shot.hit_frame in managed_services:
+                        s.merge(shot)
+                s.commit()
         print(f"[infer_spin] {clip_id}: no camera pose, skipping")
         on_progress(1.0)
         return {}
@@ -306,22 +385,21 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     event_frames = sorted(ev.frame for ev in events)
     by_frame = {ev.frame: ev for ev in events}
-    # minimum-arc length scaled to the clip's frame rate (see REF_FPS note)
-    min_fit = MIN_FIT_FRAMES * max(1, round(float(fps or REF_FPS) / REF_FPS))
     updated = 0
     for i, shot in enumerate(shots):
-        # flight window: from just after the hit to the next event (or +40)
+        if shot.hit_frame in managed_services:
+            continue
+        # Rejected recomputations must clear every result from an older fit.
+        shot.spin = 'unknown'
+        shot.spin_confidence = 0.0
+        shot.speed_kmh_3d = None
+        shot.net_clearance_m = None
         nxt = min(
-            (f for f in event_frames if f > shot.hit_frame + 2),
-            default=shot.hit_frame + 40,
+            (f for f in event_frames if f > shot.hit_frame),
+            default=None,
         )
-        frames = [
-            f for f in range(shot.hit_frame + 1, min(nxt + 1, len(points)))
-            if points[f] is not None
-        ]
-        if len(frames) < min_fit:
-            shot.spin = "unknown"
-            shot.spin_confidence = 0.0
+        frames, anchor_frame = flight_observations(track, shot.hit_frame, nxt)
+        if len(frames) < MIN_FIT_FRAMES or times[frames[-1]]-times[frames[0]] < MIN_FIT_FRAMES/REF_FPS-1e-8:
             continue
         img = np.array([points[f] for f in frames], dtype=np.float64)
 
@@ -331,11 +409,13 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         # collapses the monocular depth/speed ambiguity (see harness
         # numbers in scripts/eval_ball_speed.py)
         anchor = None
-        ev = by_frame.get(nxt)
+        ev = by_frame.get(anchor_frame)
         if ev is not None and spec is not None:
-            t_a = (ev.frame - frames[0]) / fps
-            if ev.type == "floor_bounce" and ev.court_x is not None:
-                anchor = {"kind": "floor", "xy": (ev.court_x, ev.court_y),
+            t_a = (times[ev.frame]-times[frames[0]] if 'timestamps_s' in track
+                   else (ev.frame-frames[0])/fps)
+            if ev.type == "floor_bounce":
+                floor_xy = mapper.to_court(np.array([points[ev.frame]]))[0]
+                anchor = {"kind": "floor", "xy": tuple(floor_xy),
                           "t": t_a}
             elif ev.type == "wall_bounce" and ev.frame < len(points) \
                     and points[ev.frame] is not None:
@@ -347,18 +427,24 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         # initial guesses: apparent ground position (z~1m), homography velocity
         ground = mapper.to_court(img[:2])
         p0g = np.array([ground[0, 0], ground[0, 1], 1.0])
+        velocity_guess = ((ground[1]-ground[0])/(times[frames[1]]-times[frames[0]])
+                          if 'timestamps_s' in track else
+                          (ground[1]-ground[0])*fps/(frames[1]-frames[0]))
         v0g = np.array(
             [
-                (ground[1, 0] - ground[0, 0]) * fps,
-                (ground[1, 1] - ground[0, 1]) * fps,
+                velocity_guess[0],
+                velocity_guess[1],
                 1.0,
             ]
         )
         offsets = [f - frames[0] for f in frames]
+        clock_options = ({'time_offsets_s': (times[frames]-times[frames[0]]).tolist()}
+                         if 'timestamps_s' in track else {})
         fit = fit_shot(
             img, fps, *pose, p0_guess=p0g, v0_guess=v0g,
             frame_offsets=offsets,
             anchor=anchor,
+            **clock_options,
         )
         accepted = False
         if fit is None:
@@ -376,7 +462,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             updated += 1
         if lifter is not None and lifter_applies(anchor, accepted):
             lifted = lifter.predict_speed(
-                img, offsets, fps, mapper, pose, fit if accepted else None
+                img, offsets, fps, mapper, pose, fit if accepted else None, **clock_options
             )
             if lifted is not None:
                 shot.speed_kmh_3d = round(lifted * 3.6, 1)

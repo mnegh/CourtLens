@@ -159,7 +159,7 @@ def test_handling_touches_dropped():
     fps, width = 25.0, 1920.0
     points = [None] * 400
     # handling at x~300: ball wiggles a few px around the racket
-    for f in range(90, 210):
+    for f in range(90, 255):  # observed local motion through the final touch
         points[f] = [300.0 + (f % 7), 800.0 + 10 * (f % 3)]
     # rally at 260-320: ball flies across court between hits
     for f in range(255, 330):

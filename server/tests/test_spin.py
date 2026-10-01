@@ -10,6 +10,7 @@ from courtlens.pipeline.spin import (
     classify,
     fit_shot,
     lifter_applies,
+    flight_observations,
 )
 from test_events import camera, project
 
@@ -78,3 +79,112 @@ def test_garbage_input_rejected():
     if fit is not None:
         spin, conf = classify(fit["k_m"], fit["residual_px"])
         assert spin == "unknown" or conf < 0.3
+
+
+def observation_track(fps=30):
+    return dict(points=[[f, 100] for f in range(100)], accepted=[True]*100,
+                segments=[[0, 99]], fps=fps)
+
+
+def test_spin_flight_excludes_interpolation_next_contact_and_other_identity():
+    t = observation_track()
+    t['segments'] = [[0, 15], [16, 99]]
+    t['accepted'][12] = False
+    frames, anchor = flight_observations(t, 10, 30)
+    assert frames == [11, 13, 14, 15]
+    assert anchor is None
+    t['segments'] = [[0, 99]]
+    frames, anchor = flight_observations(t, 10, 20)
+    assert 12 not in frames and frames[-1] == 19 and anchor == 20
+    t['accepted'][20] = False
+    assert flight_observations(t, 10, 20)[1] is None
+
+
+def test_spin_launch_may_follow_occlusion_but_never_a_camera_cut():
+    t = observation_track()
+    t['segments'] = [[0, 9], [13, 99]]
+    assert flight_observations(t, 10, 30)[0][0] == 13
+    t['break_frames'] = [12]
+    assert flight_observations(t, 10, 30) == ([], None)
+    t.pop('break_frames')
+    t['segments'] = [[0, 9], [15, 99]]
+    assert flight_observations(t, 10, 30) == ([], None)
+
+
+def test_spin_requires_observation_metadata_and_stops_at_adjacent_contact():
+    t = observation_track()
+    assert flight_observations(t, 10, 11) == ([], None)
+    t.pop('accepted')
+    assert flight_observations(t, 10, 30) == ([], None)
+    t = observation_track()
+    t['segments'] = []
+    assert flight_observations(t, 10, 30) == ([], None)
+    t.pop('segments')
+    assert flight_observations(t, 10, 30) == ([], None)
+
+
+@pytest.mark.parametrize('fps', [25, 30, 50, 60])
+def test_spin_fallback_window_is_time_based(fps):
+    frames, anchor = flight_observations(observation_track(fps), 0, None)
+    assert abs(frames[-1]/fps - 40/30) <= 1/fps
+    assert anchor is None
+
+
+def test_spin_simulation_horizon_preserves_missing_observation_frames():
+    all_points, _ = make_shot(0., n=30)
+    offsets = list(range(0, 30, 2))
+    k, rvec, tvec = camera()
+    fit = fit_shot(all_points[offsets], FPS, k, None, rvec, tvec,
+        p0_guess=np.array([4.5, 5., 1.]), v0_guess=np.array([.5, 10., 1.]),
+        frame_offsets=offsets)
+    assert fit is not None
+    assert fit['n'] == 29  # duration, not the count of observations (15)
+
+
+def test_spin_stage_uses_raw_evidence_and_clears_stale_results(tmp_path, monkeypatch):
+    import json
+    from sqlmodel import SQLModel, create_engine, select
+    from courtlens import config, db
+    from courtlens.db.models import Calibration, Shot, Event
+    from courtlens.pipeline import spin
+    from courtlens.models_ml.speed_lift import SpeedLifter
+
+    engine = create_engine(f'sqlite:///{tmp_path}/spin.sqlite')
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(db, 'engine', engine)
+    monkeypatch.setattr(config, 'CLIPS_DIR', tmp_path/'clips')
+    cdir = config.clip_dir('clip'); cdir.mkdir(parents=True)
+    t = observation_track()
+    t['points_raw'] = [[float(f), 10.] for f in range(100)]
+    t['points'] = [[999., 999.]]*100
+    t['segments'] = [[0, 29], [30, 99]]
+    t['accepted'][2] = False
+    (cdir/'track.json').write_text(json.dumps(t))
+    k, rv, tv = camera()
+    calibration = dict(camera_matrix=k.tolist(), rvec=rv.tolist(), tvec=tv.tolist(),
+                       h_court_from_image=np.eye(3).tolist())
+    with db.session() as s:
+        s.add(Calibration(clip_id='clip', points_json='{}', result_json=json.dumps(calibration)))
+        for f in (0, 40):
+            s.add(Shot(clip_id='clip', hit_frame=f, frames_used=10, spin='topspin',
+                       spin_confidence=.9, speed_kmh_3d=150, net_clearance_m=.7))
+        s.add(Event(clip_id='clip', frame=40, type='hit'))
+        s.add(Event(clip_id='clip', frame=41, type='floor_bounce'))
+        s.commit()
+    calls = []
+    def reject(img, fps, *pose, **kwargs):
+        calls.append((img, kwargs))
+        return None
+    monkeypatch.setattr(spin, 'fit_shot', reject)
+    monkeypatch.setattr(SpeedLifter, 'available', staticmethod(lambda: False))
+    spin.run('clip', lambda _: None)
+    assert len(calls) == 1
+    img, kwargs = calls[0]
+    assert img[:, 0].tolist() == [1.] + list(np.arange(3., 30.))
+    assert kwargs['anchor'] is None
+    assert kwargs['v0_guess'][0] == pytest.approx(30.)  # two-frame gap, not doubled
+    with db.session() as s:
+        for shot in s.exec(select(Shot)):
+            assert shot.speed_kmh_3d is None and shot.net_clearance_m is None
+            assert shot.spin == 'unknown' and shot.spin_confidence == 0
+    engine.dispose()

@@ -193,7 +193,8 @@ def test_recalibration_invalidates_geometry_and_preserves_labels(env, monkeypatc
     client, cdir = env
     track(cdir)
     (cdir / "ball_raw.json").write_text("{}")
-    for name in ("players.json", "heatmap.png", "heatmap_near_a.png", "render_trail.mp4", "render_fx.mp4"):
+    for name in ("players.json", "heatmap.png", "heatmap_near_a.png", "render_trail.mp4", "render_fx.mp4",
+                 "event_context.json", "service_speed_context.json"):
         (cdir / name).write_text("old")
     add(Event(id="event", clip_id="clip", frame=2, type="hit", source="manual", court_x=100),
         Shot(clip_id="clip", hit_frame=2, frames_used=3))
@@ -228,7 +229,7 @@ def test_manually_unscored_rally_survives_resegmentation(env, monkeypatch):
     track(cdir)
     add(Rally(clip_id="clip", index=0, start_frame=1, end_frame=20,
               winner=None, winner_source="manual"))
-    monkeypatch.setattr(rallies, "segment", lambda *_: [
+    monkeypatch.setattr(rallies, "segment", lambda *_, **__: [
         {"start_frame": 1, "end_frame": 20, "suggested_winner": "far"}])
     rallies.run("clip", lambda _: None)
     assert rows(Rally)[0].winner is None

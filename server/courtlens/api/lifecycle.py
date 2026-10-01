@@ -37,6 +37,9 @@ def invalidate_analysis(s, clip: Clip, *, geometry: bool = False) -> None:
     for shot in s.exec(select(Shot).where(Shot.clip_id == clip.id)):
         s.delete(shot)
     invalidate_exports(clip.id)
+    (clip_dir(clip.id) / "trajectory_comparison.json").unlink(missing_ok=True)
+    (clip_dir(clip.id) / "event_context.json").unlink(missing_ok=True)
+    (clip_dir(clip.id) / "service_speed_context.json").unlink(missing_ok=True)
     if geometry:
         for ev in s.exec(select(Event).where(Event.clip_id == clip.id)):
             ev.court_x = ev.court_y = None

@@ -226,3 +226,28 @@ def test_wall_bounce_reversal_survives():
     # Post-bounce direction must be represented (positions decrease in x)
     xs = [p[0] for p in points if p is not None]
     assert min(xs) < 1500
+@pytest.mark.parametrize('fps', [25, 30, 50, 60])
+def test_stationary_lower_rank_candidates_are_removed_without_losing_moving_ball(fps):
+    from courtlens.pipeline.tracking import suppress_persistent_candidates
+    n = int(fps)
+    candidates = [[[100+5*f, 200, .95], [500+(f%3)*.3, 300, .6]] for f in range(n)]
+    filtered, dropped = suppress_persistent_candidates(candidates, 1920, fps)
+    assert dropped == n
+    assert filtered == [[cs[0]] for cs in candidates]
+
+
+def test_stationary_candidate_memory_is_local_and_does_not_cross_cuts():
+    from courtlens.pipeline.tracking import suppress_persistent_candidates
+    stationary = [[[100., 200., .8]] for _ in range(14)]
+    assert suppress_persistent_candidates(stationary, 1920, 25)[1] == 14
+    assert suppress_persistent_candidates(stationary, 1920, 25, [7])[1] == 0
+    later = [[] for _ in range(10)] + [[[100+10*f, 200., .9]] for f in range(8)]
+    filtered, dropped = suppress_persistent_candidates(stationary+later, 1920, 25)
+    assert dropped == 14
+    assert filtered[-8:] == later[-8:]  # no global spatial blacklist
+
+
+def test_slow_drift_is_not_accumulated_into_a_stationary_candidate():
+    from courtlens.pipeline.tracking import suppress_persistent_candidates
+    candidates = [[[100+f, 200., .9]] for f in range(40)]
+    assert suppress_persistent_candidates(candidates, 1920, 25) == (candidates, 0)

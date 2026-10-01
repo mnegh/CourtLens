@@ -88,14 +88,54 @@ def _calibrate_pose(
         flags |= cv2.CALIB_FIX_PRINCIPAL_POINT
     if len(ids) < MIN_POINTS_DISTORTION:
         flags |= cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2
+    # A low residual on clustered clicks can hide a radial fold elsewhere in
+    # the image. Such a model has no usable inverse for some visible pixels.
+    # Retry with fewer radial terms, using a fresh initial guess each time.
+    attempts = dict.fromkeys((flags, flags | cv2.CALIB_FIX_K2,
+                             flags | cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2))
+    for fit_flags in attempts:
+        try:
+            err, k_mat, dist, rvecs, tvecs = cv2.calibrateCamera(
+                obj.reshape(1, -1, 3), img.reshape(1, -1, 2), (w, h),
+                k_guess.copy(), None, flags=fit_flags,
+            )
+        except cv2.error:
+            continue
+        if radial_model_covers_image(k_mat, dist.reshape(-1), image_size):
+            return float(err), k_mat, dist.reshape(-1), rvecs[0], tvecs[0]
+    return None
+
+
+def radial_model_covers_image(k_mat, dist, image_size: tuple[int, int]) -> bool:
+    """Can the first monotonic radial branch reach every image corner?
+
+    With zero tangential distortion, rd = r(1+k1*r²+k2*r⁴+k3*r⁶).
+    Its first positive stationary radius bounds the invertible central branch.
+    A fold outside the observed image is allowed; one before its corners is not.
+    This checks coverage, not calibration accuracy or numerical solver stability.
+    """
+    k = np.asarray(k_mat, dtype=float)
+    d = np.asarray(dist, dtype=float).reshape(-1)
+    if (k.shape != (3, 3) or len(d) < 5 or not np.isfinite(k).all()
+            or not np.isfinite(d).all() or min(k[0, 0], k[1, 1]) <= 0
+            or np.any(d[2:4] != 0)):
+        return False
+    w, h = image_size
+    corners = np.array([[0., 0., 1.], [w-1., 0., 1.],
+                        [0., h-1., 1.], [w-1., h-1., 1.]])
     try:
-        err, k_mat, dist, rvecs, tvecs = cv2.calibrateCamera(
-            obj.reshape(1, -1, 3), img.reshape(1, -1, 2), (w, h),
-            k_guess, None, flags=flags,
-        )
-    except cv2.error:
-        return None
-    return float(err), k_mat, dist.reshape(-1), rvecs[0], tvecs[0]
+        normalized = corners @ np.linalg.inv(k).T
+    except np.linalg.LinAlgError:
+        return False
+    required = float(np.linalg.norm(normalized[:, :2], axis=1).max())
+    k1, k2, k3 = d[0], d[1], d[4]
+    roots = np.roots([7*k3, 5*k2, 3*k1, 1.])
+    positive = [float(v.real) for v in roots if abs(v.imag) < 1e-9 and v.real > 0]
+    if not positive:
+        return True
+    q = min(positive)
+    maximum = np.sqrt(q) * (1+k1*q+k2*q*q+k3*q*q*q)
+    return bool(np.isfinite(maximum) and maximum > required)
 
 
 def mirror_labels(spec: CourtSpec, image_points: dict) -> dict:

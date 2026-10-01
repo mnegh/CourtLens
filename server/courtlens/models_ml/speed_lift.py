@@ -47,6 +47,7 @@ def lift_features(
     mapper,
     pose: tuple,
     fit: dict | None,
+    *, time_offsets_s=None,
 ) -> tuple[np.ndarray, float] | None:
     """-> (feature vector, homography speed m/s), or None when degenerate.
 
@@ -57,9 +58,13 @@ def lift_features(
     import cv2
 
     img = np.asarray(img_pts, dtype=np.float64)
-    t = np.asarray(frame_offsets, dtype=np.float64) / fps
+    if not np.isfinite(fps) or fps <= 0:
+        return None
+    t = (np.asarray(time_offsets_s, dtype=np.float64) if time_offsets_s is not None
+         else np.asarray(frame_offsets, dtype=np.float64)/fps)
     n = len(img)
-    if n < 3 or t[-1] <= t[0]:
+    if (n < 3 or img.shape != (n, 2) or not np.isfinite(img).all()
+            or t.shape != (n,) or not np.isfinite(t).all() or np.any(np.diff(t) <= 0)):
         return None
     court = mapper.to_court(img)
     dt = np.diff(t)
@@ -71,8 +76,8 @@ def lift_features(
     third = len(sp) // 3
     v_mid = float(sp[third: max(2 * third, third + 1)].mean())
 
-    # homography speed exactly as pipeline/speed.py: linear velocity fit
-    # over the first <=7 observations
+    # Short initial ground-plane velocity feature. Preserve the trained
+    # seven-observation definition while honoring elapsed observation time.
     m = min(7, n)
     a = np.vstack([t[:m] - t[0], np.ones(m)]).T
     sol, *_ = np.linalg.lstsq(a, court[:m], rcond=None)
@@ -143,11 +148,13 @@ class SpeedLifter:
         mapper,
         pose: tuple,
         fit: dict | None = None,
+        *, time_offsets_s=None,
     ) -> float | None:
         """Lifted launch speed (m/s) for an unanchored shot, or None."""
         if len(img_pts) < MIN_OBS:
             return None
-        out = lift_features(img_pts, frame_offsets, fps, mapper, pose, fit)
+        out = lift_features(img_pts, frame_offsets, fps, mapper, pose, fit,
+                            time_offsets_s=time_offsets_s)
         if out is None:
             return None
         x, v_h = out

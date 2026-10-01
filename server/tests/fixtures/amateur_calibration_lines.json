@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "package_id": "fdae886c34a6_00026320_00026344",
+  "clip_id": "fdae886c34a6",
+  "video_sha256": "a85a962655da04f9edf00bec02228fd5e2e26aaf4c461ad01b8e7e7357f251b4",
+  "frame": 26337,
+  "evidence": {
+    "frame": 26337,
+    "image": "frames/00026337.jpg",
+    "sha256": "9b8706144d66994769930da7a484412093a65e689fab9e868d10cd2e71916e27"
+  },
+  "annotator": "reviewed",
+  "model_version": null,
+  "method": "interactive_visual_review",
+  "review_status": "reviewed",
+  "prior_predictions_seen": true,
+  "split": "train",
+  "lines": [
+    {
+      "id": "near_service_floor",
+      "start_key": "service_nl",
+      "end_key": "service_nr",
+      "points_px": [
+        [
+          150,
+          854.0
+        ],
+        [
+          250,
+          855.5
+        ],
+        [
+          350,
+          856.0
+        ],
+        [
+          450,
+          857.5
+        ],
+        [
+          800,
+          861.0
+        ],
+        [
+          1100,
+          864.0
+        ],
+        [
+          1250,
+          865.0
+        ],
+        [
+          1400,
+          866.5
+        ],
+        [
+          1550,
+          867.0
+        ],
+        [
+          1700,
+          868.0
+        ],
+        [
+          1780,
+          869.0
+        ]
+      ],
+      "tolerance_px": 2.0,
+      "status": "accepted",
+      "note": "Color-assisted paint-center samples checked in source crops. Samples avoid player occlusion and stop short of the right endpoint. Points lie on the known service line; positions along it are unknown, not metric annotations."
+    }
+  ],
+  "notes": "Supplementary geometry modality linked to the existing reviewed package. This sidecar does not add fictitious named landmark points or change the core annotation task schema. Targeted camera-development evidence; the same physical line as withheld endpoint tests supplies additional observations."
+}

@@ -29,6 +29,7 @@ SERVE_MARGIN_M = 1.0  # slack behind the serve line (position noise, foot room)
 def serve_hits(
     rallies: list[dict], hits: list[dict], net_y: float,
     serve_min_from_net: float | None,
+    confirmed_serve_frames=(),
 ) -> set[int]:
     """Frames of hits that open a rally AND were struck from serve depth.
 
@@ -52,6 +53,10 @@ def serve_hits(
             None,
         )
         if first is None:
+            continue
+        # An edit can expose the middle of a point or ball handling. Being
+        # the first hit after that split is not independent serve evidence.
+        if (rd.get('start_from_cut') or rd.get('start_after_terminal')) and first['frame'] not in confirmed_serve_frames:
             continue
         depth_y = first.get("feet_y")
         if depth_y is None:
@@ -195,28 +200,72 @@ def serve_box_call(
 
 
 def segment(
-    points: list, events: list[dict], fps: float, net_y: float = 10.0
+    points: list, events: list[dict], fps: float, net_y: float = 10.0,
+    break_frames=(), serve_frames=(), feed_frames=(),
+    terminal_frames=(), event_gap_bridges=(), activity_frames=(),
 ) -> list[dict]:
-    """events: [{frame, type, court_y?}] sorted. Returns rally dicts."""
+    """events: [{frame, type, court_y?}] sorted. Returns rally dicts.
+
+    Optional experimental inputs must be independently supported: terminal
+    frames identify net contacts that ended play, and bridge pairs identify
+    event gaps supported by observed activity. Activity frames are observed
+    ball motion retained after a contact hypothesis was disproved; they cannot
+    start a rally without a hit or contribute to a winner/serve decision.
+    Net touches alone do not imply a rally ending.
+    """
+    events = [ev for ev in events if ev["frame"] not in feed_frames or ev.get("source", "auto") != "auto"]
     if not events:
         return []
+    occupied = {ev['frame'] for ev in events}
+    events = sorted(events + [dict(frame=f, type='ball_activity') for f in set(activity_frames)
+                              if f not in occupied and 0 <= f < len(points)],
+                    key=lambda ev: ev['frame'])
     gap_frames = int(QUIET_GAP_S * fps)
+    terminals = set(terminal_frames) & {e['frame'] for e in events if e['type']=='net_contact'}
+    bridges = set(map(tuple,event_gap_bridges))
+    boundaries = sorted(set(break_frames) | set(serve_frames) | {f+1 for f in terminals})
+
+    def close(group, start_from_cut=False, start_after_terminal=False):
+        rd = _close(group, points, fps, net_y)
+        if rd is not None:
+            previous = max((f for f in boundaries if f <= group[0]["frame"]), default=0)
+            following = min((f for f in boundaries if f > group[-1]["frame"]), default=len(points))
+            rd["start_frame"] = max(rd["start_frame"], previous)
+            rd["end_frame"] = min(rd["end_frame"], following-1)
+            if start_from_cut:
+                rd['start_from_cut'] = True
+            if start_after_terminal:
+                rd['start_after_terminal'] = True
+        return rd
 
     # Activity mask from ball presence, used to extend rally bounds
     rallies: list[dict] = []
     cur: list[dict] = [events[0]]
+    start_from_cut = False
+    start_after_terminal = False
     for ev in events[1:]:
-        if ev["frame"] - cur[-1]["frame"] > gap_frames:
-            rallies.append(_close(cur, points, fps, net_y))
+        pair = (cur[-1]['frame'],ev['frame'])
+        quiet = ev['frame']-cur[-1]['frame'] > gap_frames and pair not in bridges
+        cut = any(cur[-1]['frame'] < f <= ev['frame'] for f in break_frames)
+        serve = ev['frame'] in serve_frames
+        terminal = cur[-1]['frame'] in terminals
+        if quiet or cut or serve or terminal:
+            rallies.append(close(cur, start_from_cut, start_after_terminal))
+            start_from_cut = cut and not quiet and not serve
+            start_after_terminal = terminal and not quiet and not serve
             cur = [ev]
         else:
             cur.append(ev)
-    rallies.append(_close(cur, points, fps, net_y))
-    return [r for r in rallies if r is not None]
+    rallies.append(close(cur, start_from_cut, start_after_terminal))
+    result = [r for r in rallies if r is not None]
+    for left, right in zip(result, result[1:]):
+        if left["end_frame"] >= right["start_frame"]:
+            left["end_frame"] = right["start_frame"] - 1
+    return result
 
 
 def _close(evs: list[dict], points: list, fps: float, net_y: float) -> dict | None:
-    if len(evs) < MIN_RALLY_EVENTS:
+    if len(evs) < MIN_RALLY_EVENTS or not any(ev["type"] == "hit" for ev in evs):
         return None
     start, end = evs[0]["frame"], evs[-1]["frame"]
     # extend to surrounding ball presence (half a second margin)
@@ -254,19 +303,22 @@ def _close(evs: list[dict], points: list, fps: float, net_y: float) -> dict | No
     return {"start_frame": s, "end_frame": e, "suggested_winner": suggested}
 
 
-def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
+def run(clip_id: str, on_progress: Callable[[float], None], *,
+        experimental_observed_rally_bridges: bool = False) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
     with session() as s:
         evs = [
             {"frame": ev.frame, "type": ev.type,
-             "court_x": ev.court_x, "court_y": ev.court_y}
+             "court_x": ev.court_x, "court_y": ev.court_y, "source": ev.source,
+             "confidence": ev.confidence}
             for ev in s.exec(
                 clip_events(clip_id)
             )
         ]
     net_y = 10.0
     serve_min = None
+    sport = None
     box_from_net, box_x = 0.0, None
     with session() as s:
         from courtlens.db.models import Calibration
@@ -275,13 +327,49 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         if cal:
+            sport = cal.sport
             spec = get_spec(cal.sport)
             net_y = spec.length / 2
             serve_min = spec.serve_min_from_net
             box_from_net = spec.service_box_from_net
             box_x = spec.service_box_x
     on_progress(0.3)
-    new = segment(track["points"], evs, track["fps"], net_y)
+    context_file = cdir / "event_context.json"
+    context = json.loads(context_file.read_text()) if context_file.exists() else {}
+    live_hits = {ev["frame"] for ev in evs if ev["type"] == "hit"}
+    launches = [c for c in context.get("service_launches", []) if c["frame"] in live_hits]
+    from courtlens.pipeline.launch_apex import rally_activity_frames
+    activity = rally_activity_frames(evs, track, context.get('launch_apexes', []))
+    from courtlens.pipeline.floor_apex import floor_activity_frames
+    activity += floor_activity_frames(evs, track, context.get('floor_apexes', []))
+    bridge_audit = []
+    if experimental_observed_rally_bridges:
+        from courtlens.pipeline.observed_rally_activity import observed_gap_bridges
+        feeds = {c['feed_bounce_frame'] for c in launches if c.get('feed_bounce_frame') is not None}
+        effective = [e for e in evs if e['frame'] not in feeds or e.get('source', 'auto') != 'auto']
+        occupied = {e['frame'] for e in effective}
+        effective += [dict(frame=f, type='ball_activity') for f in set(activity)
+                      if f not in occupied and 0 <= f < len(track['points'])]
+        bridge_audit = observed_gap_bridges(
+            track, effective, suppressed_events=context.get('suppressed_candidates'),
+            boundary_frames=feeds | {c['frame'] for c in launches}, quiet_s=QUIET_GAP_S)
+        # A merge can no longer match the old manual rally's two endpoints.
+        # Keep its segmentation intact instead of losing the user's winner.
+        with session() as s:
+            manual_spans = [(r.start_frame, r.end_frame) for r in s.exec(
+                select(Rally).where(Rally.clip_id == clip_id, Rally.winner_source == 'manual'))]
+        margin = int(.5 * track['fps'])
+        bridge_audit = [r for r in bridge_audit if not any(
+            start <= r['after'] + margin and end >= r['before'] - margin
+            for start, end in manual_spans)]
+    (cdir / 'rally_activity_context.json').write_text(json.dumps({
+        'experimental_observed_rally_bridges': experimental_observed_rally_bridges,
+        'bridges': bridge_audit}))
+    new = segment(track["points"], evs, track["fps"], net_y,
+                  track.get("break_frames", []), [c["frame"] for c in launches],
+                  [c["feed_bounce_frame"] for c in launches if c.get('feed_bounce_frame') is not None],
+                  activity_frames=activity,
+                  event_gap_bridges=[(r['before'], r['after']) for r in bridge_audit])
 
     with session() as s:
         old = list(s.exec(select(Rally).where(Rally.clip_id == clip_id)))
@@ -331,11 +419,21 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
             hits.append({
                 "frame": ev.frame,
+                "source": ev.source,
                 "court_y": ev.court_y,
                 "feet": feet,
                 "feet_y": feet[1] if feet else None,
             })
-        serve_frames = serve_hits(new, hits, net_y, serve_min)
+        serve_frames = serve_hits(new, hits, net_y, serve_min, [c['frame'] for c in launches])
+        serve_audit = []
+        if sport == 'padel':
+            from courtlens.pipeline.serve_evidence import supported_serves
+            serve_frames, serve_audit = supported_serves(
+                serve_frames, hits, track, pframes, stride,
+                [c['frame'] for c in launches])
+        (cdir / 'serve_context.json').write_text(json.dumps({
+            'sport': sport, 'decisions': serve_audit,
+            'note': 'Inferred serve classification only. Withheld labels represent insufficient support, not deleted hit events.'}))
         feet_by_frame = {h["frame"]: h["feet"] for h in hits}
         n_in_box = 0
         for shot in s.exec(select(Shot).where(Shot.clip_id == clip_id)):

@@ -57,7 +57,7 @@ AUDIO_WINDOW = 3  # frames: audio onset within this of a hit boosts confidence
 # the ball (a serve growing out of the handling stretch).
 HANDLING_MAX_GAP_S = 2.5  # links longer than this are separated by rally logic anyway
 HANDLING_TRAVEL_FRAC = 0.13  # of frame width (~250 px at 1920)
-HANDLING_MIN_HITS = 3
+HANDLING_MIN_HITS = 2
 # The frame windows above (V_SMOOTH, REFINE_WINDOW/FIT/GATE, MERGE_WINDOW,
 # AUDIO_WINDOW) are durations tuned on ~30 fps footage — occlusion fills,
 # smoothing spans and merge tolerances are physical-time phenomena, so
@@ -89,6 +89,7 @@ def refine_kink_frame(
     hi: int | None = None,
     accepted: list | None = None,
     fscale: int = 1,
+    segment_bounds: tuple[int, int] | None = None,
 ) -> int:
     """Snap a detected event to the trajectory's true vertex (changepoint fit).
 
@@ -121,7 +122,7 @@ def refine_kink_frame(
     fit_span = REFINE_FIT * fscale
 
     def real(f: int) -> bool:
-        return points[f] is not None and (accepted is None or accepted[f])
+        return (segment_bounds is None or segment_bounds[0] <= f <= segment_bounds[1]) and points[f] is not None and (accepted is None or accepted[f])
 
     if all(
         real(f)
@@ -401,7 +402,11 @@ def suppress_reviewed(
 
 
 def drop_handling_touches(
-    events: list[dict], points: list, width: float, fps: float
+    events: list[dict], points: list, width: float, fps: float,
+    accepted: list | None = None,
+    protected_frames: set[int] | None = None,
+    *, track_spans: list | None = None, break_frames=(),
+    departure_evidence=None, departure_audit=None,
 ) -> tuple[list[dict], int]:
     """Remove between-point ball-handling events (see HANDLING_* notes).
 
@@ -411,9 +416,11 @@ def drop_handling_touches(
     the ball into flight (a serve growing out of the handling stretch) —
     along with the floor/wall bounces between dropped touches (the
     keepy-up bounces). Attribution gaps break chains, so this only fires
-    where identity evidence is consecutive and solid.
+    where identity evidence is consecutive and solid. Supplied track identity
+    spans and video cuts bound both chain links and outgoing-flight evidence.
     """
     hits = [ev for ev in events if ev["type"] == "hit"]
+    protected_frames = protected_frames or set()
     max_travel = HANDLING_TRAVEL_FRAC * width
     max_gap = int(HANDLING_MAX_GAP_S * fps)
 
@@ -421,10 +428,18 @@ def drop_handling_touches(
         """Max ball displacement from its position at frame a over (a, b]."""
         if a >= len(points) or points[a] is None:
             return None
+        if (any(a < cut <= b for cut in break_frames)
+                or track_spans is not None and not any(
+                    start <= a <= b <= end for start, end in track_spans)):
+            return None
         p0 = points[a]
+        observed = [f for f in range(a, min(b+1, len(points)))
+                    if points[f] is not None and (accepted is None or accepted[f])]
+        if len(observed) < max(3, .6 * (b-a+1)):
+            return None  # missing flight is not evidence that the ball stayed local
         best = None
         for f in range(a + 1, min(b + 1, len(points))):
-            if points[f] is not None:
+            if points[f] is not None and (accepted is None or accepted[f]):
                 d = float(np.hypot(points[f][0] - p0[0], points[f][1] - p0[1]))
                 best = d if best is None else max(best, d)
         return best
@@ -436,6 +451,7 @@ def drop_handling_touches(
         t = travel(a["frame"], b["frame"])
         if (
             a.get("player_id")
+            and a["frame"] not in protected_frames and b["frame"] not in protected_frames
             and a.get("player_id") == b.get("player_id")
             and b["frame"] - a["frame"] <= max_gap
             and t is not None
@@ -457,8 +473,24 @@ def drop_handling_touches(
             else last + max_gap
         t_out = travel(last, nxt)
         launches = t_out is not None and t_out >= max_travel
-        doomed = chain[:-1] if launches else chain
+        departure_protected = False
+        if not launches and t_out is not None and departure_evidence is not None:
+            evidence = departure_evidence(hits[chain[-1]], nxt)
+            if evidence is not None:
+                departure_protected = True
+                if departure_audit is not None:
+                    departure_audit.append(dict(evidence,
+                        chain_frames=[hits[i]['frame'] for i in chain],
+                        outgoing_travel_px=t_out, handling_travel_threshold_px=max_travel))
+        # An occluded outgoing flight could be a serve. Missing evidence
+        # cannot justify deleting the last touch in the chain.
+        doomed = chain[:-1] if launches or t_out is None else chain
         drop.update(hits[i]["frame"] for i in doomed)
+        if departure_protected:
+            drop.discard(last)
+        # Opponent-departure evidence supports the final hit only. Preserve the
+        # original handling span for earlier bounce suppression; shortening it
+        # would also resurrect unrelated floor/wall hypotheses in the prefix.
         if len(doomed) >= 2:
             spans.append((hits[doomed[0]]["frame"], hits[doomed[-1]]["frame"]))
 
@@ -475,7 +507,42 @@ def drop_handling_touches(
     return out, dropped
 
 
-def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
+def contact_fit_bounds(segment, event_frames, index):
+    """Exclude neighboring contacts from the observations supporting a fit."""
+    first, last = segment
+    if index:
+        first = max(first, event_frames[index-1]+1)
+    if index+1 < len(event_frames):
+        last = min(last, event_frames[index+1]-1)
+    return first, last
+
+
+def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall_continuity: bool = False,
+        experimental_handling_boundaries: bool = False,
+        experimental_peak_boundary: bool = False,
+        experimental_contact_fit_bounds: bool = False,
+        experimental_observed_floor_bounds: bool = False,
+        experimental_late_floor_timing: bool = False,
+        experimental_overhead_gaps: bool = False,
+        experimental_perspective_floor: bool = False,
+        experimental_pre_hit_floor: bool = False,
+        experimental_stable_hit_timing: bool = False,
+        experimental_departure_contacts: bool = False,
+        experimental_side_wall_typing: bool = False,
+        experimental_wall_floor_sequence: bool = False,
+        experimental_handling_departures: bool = False,
+        experimental_service_departures: bool = False,
+        experimental_low_volleys: bool = False,
+        experimental_corroborated_floors: bool = False,
+        experimental_launch_apexes: bool = False,
+        experimental_racket_wall_conflicts: bool = False,
+        experimental_release_apexes: bool = False,
+        experimental_floor_apexes: bool = False,
+        experimental_boundary_hits: bool = False,
+        experimental_service_boundary_hits: bool = False,
+        experimental_service_boundary_speeds: bool = False,
+        experimental_service_apexes: bool = False,
+        experimental_receiver_returns: bool = False) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
     on_progress(0.1)
@@ -512,9 +579,15 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     from courtlens.models_ml.event_classifier import EventClassifier, model_path_for
 
     model_path = model_path_for(sport)
+    suppressed_peaks = []
+    racket_wall_changes = []
+    classifier = None
     if EventClassifier.available(model_path):
-        learned = EventClassifier(model_path).scan(
-            pts, track["segments"], track["width"], fps=track["fps"]
+        classifier = EventClassifier(model_path)
+        learned = classifier.scan(
+            pts, track["segments"], track["width"], fps=track["fps"],
+            suppressed_peaks=suppressed_peaks if sport == 'padel' else None,
+            experimental_peak_boundary=experimental_peak_boundary,
         )
         # The 4-class padel model emits learned wall_bounce events; the
         # geometric ray test now serves as their location veto (a wall can
@@ -551,6 +624,12 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         # means the ray merely crossed a wall plane (racket contacts and
         # serve bounces did this constantly; the wall used to win
         # unconditionally and ate them).
+        if experimental_racket_wall_conflicts and sport == 'padel' and (cdir/'players.json').exists():
+            from courtlens.pipeline.racket_wall_conflicts import resolve_racket_wall_conflicts
+            merge_players = json.loads((cdir/'players.json').read_text())
+            deduped_walls, racket_wall_changes = resolve_racket_wall_conflicts(
+                deduped_walls, learned, track,
+                {int(f): ps for f, ps in merge_players['frames'].items()}, merge_players['stride'])
         kept_walls = [
             w for w in deduped_walls
             if not any(
@@ -587,6 +666,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     accepted = track.get("accepted")
     fscale = _fscale(track["fps"])
     events.sort(key=lambda ev: ev["frame"])
+    fit_event_frames = [ev['frame'] for ev in events]
+    late_floor_proposals = []
     moved = 0
     for i, ev in enumerate(events):
         lo = None if i == 0 else (events[i - 1]["frame"] + ev["frame"]) // 2 + 1
@@ -595,7 +676,30 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if i == len(events) - 1
             else (ev["frame"] + events[i + 1]["frame"]) // 2
         )
-        f = refine_kink_frame(pts, ev["frame"], lo, hi, accepted, fscale)
+        bounds = next(((s, e) for s, e in track["segments"] if s <= ev["frame"] <= e), None)
+        peak = ev['frame']
+        late_target = None
+        if (experimental_late_floor_timing and bounds is not None
+                and ev['type'] == 'floor_bounce' and ev.get('confidence', 0) >= .9
+                and accepted is not None and accepted[peak] and pts[peak] is not None):
+            limited = contact_fit_bounds(bounds, fit_event_frames, i)
+            bounded = refine_kink_frame(pts, peak, lo, hi, accepted, fscale, limited)
+            if bounded == peak:
+                late_target = peak
+        observed_floor = (experimental_observed_floor_bounds
+            and ev['type'] == 'floor_bounce' and ev.get('confidence', 0) >= .9
+            and accepted is not None and accepted[ev['frame']]
+            and pts[ev['frame']] is not None)
+        if (experimental_contact_fit_bounds or observed_floor) and bounds is not None:
+            # Search bounds alone do not isolate a fit: its supporting samples
+            # must also stop before another contact changes ball velocity.
+            bounds = contact_fit_bounds(bounds, fit_event_frames, i)
+        f = refine_kink_frame(pts, ev["frame"], lo, hi, accepted, fscale, bounds)
+        if late_target is not None and late_target != f:
+            late_floor_proposals.append(dict(event=ev, frame=late_target,
+                previous_frame=f, original_confidence=ev['confidence'],
+                fit_bounds=list(limited), source='inferred',
+                reason='observed_floor_peak_preserved_after_context'))
         if f != ev["frame"]:
             ev["frame"] = f
             moved += 1
@@ -623,41 +727,206 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     # detect_players artifact exists). Resolves per-side stats and helps the
     # hit-vs-bounce ambiguity downstream.
     players_file = cdir / "players.json"
+    service_context = []
+    racket_launches = []
+    retyped = []
+    floor_retyped = []
+    boundary_hit_changes = []
+    before_context = [dict(ev) for ev in events]
+    from courtlens.pipeline.contact_context import attribute_hits, recover_padel_serves, resolve_racket_bounces, resolve_floor_hits, filter_hit_evidence
     if players_file.exists():
         pdata = json.loads(players_file.read_text())
         pframes = {int(k): v for k, v in pdata["frames"].items()}
         stride = pdata.get("stride", 3)
-        for ev in events:
-            if ev["type"] != "hit" or ev.get("court_x") is None:
-                continue
-            nearby = [
-                pframes[f]
-                for f in range(ev["frame"] - 2 * stride, ev["frame"] + 2 * stride + 1)
-                if f in pframes and pframes[f]
-            ]
-            best, best_d = None, 6.0  # meters gate
-            for persons in nearby:
-                for p in persons:
-                    d = float(
-                        np.hypot(
-                            p["feet_court"][0] - ev["court_x"],
-                            p["feet_court"][1] - ev["court_y"],
-                        )
-                    )
-                    if d < best_d:
-                        best, best_d = p, d
-            if best is not None:
-                net_y = get_spec(sport).length / 2
-                ev["player"] = "near" if best["feet_court"][1] < net_y else "far"
-                ev["player_id"] = best.get("pid")
+        spec = get_spec(sport)
+        if (experimental_boundary_hits or experimental_service_boundary_hits) and sport == 'padel':
+            from courtlens.pipeline.boundary_hits import recover_boundary_hits
+            recovered, boundary_hit_changes = recover_boundary_hits(
+                events, track, pframes, stride, classifier,
+                service_geometry=(spec.length/2, spec.serve_min_from_net)
+                if experimental_service_boundary_hits else None)
+            events = sorted(events + recovered, key=lambda ev: ev['frame'])
+            before_context = [dict(ev) for ev in events]
+        retyped = resolve_racket_bounces(events, track, pframes, stride)
+        attribute_hits(events, pts, pframes, stride, spec.length/2)
+        if sport == "padel":
+            recovered, service_context = recover_padel_serves(
+                events, track, pframes, stride, spec.length/2, spec.serve_min_from_net)
+            events = sorted(events + recovered, key=lambda ev: ev["frame"])
+            from courtlens.pipeline.racket_launch import recover_racket_launches
+            recovered, racket_launches = recover_racket_launches(
+                events, track, pframes, stride, spec.length/2, spec.serve_min_from_net)
+            events = sorted(events + recovered, key=lambda ev: ev['frame'])
 
+    events, hit_evidence = filter_hit_evidence(
+        events, track, {c['frame'] for c in retyped + service_context + racket_launches})
+
+    handling_departures = []
+    service_departures = []
+    if players_file.exists():
+        departure_evidence = None
+        if experimental_handling_departures:
+            from courtlens.pipeline.handling_departures import observed_opponent_departure
+            departure_evidence = lambda event, nxt: observed_opponent_departure(
+                event, nxt, track, pframes, stride, spec.length/2)
+        before_handling = [dict(e) for e in events]
         events, n_handling = drop_handling_touches(
-            events, pts, track["width"], track["fps"]
+            events, pts, track["width"], track["fps"], track.get("accepted"),
+            {c["frame"] for c in retyped + service_context + racket_launches},
+            track_spans=track.get('segments') if experimental_handling_boundaries else None,
+            break_frames=(track.get('break_frames', []) if experimental_handling_boundaries else [])
+                         + track.get('identity_break_frames', []),
+            departure_evidence=departure_evidence, departure_audit=handling_departures,
         )
         if n_handling:
             print(f"[detect_events] {clip_id}: dropped {n_handling} "
                   f"between-point handling events")
+        if experimental_service_departures and sport == 'padel':
+            from courtlens.pipeline.service_departures import restore_service_departures
+            events, service_departures = restore_service_departures(
+                before_handling, events, track, pframes, stride,
+                spec.length/2, spec.serve_min_from_net)
+            service_context.extend(service_departures)
+        # Reclassify only candidates that survive the handling context. Doing
+        # this earlier can break a handling chain and resurrect spurious events.
+        floor_retyped = resolve_floor_hits(events, track, pframes, stride, mapper, spec)
+        events.sort(key=lambda ev: ev['frame'])
+
+    # Improve detections stuck on observed edges of short contact occlusions.
+    # Work after classification/handling so timing cannot resurrect candidates.
+    from courtlens.pipeline.contact_timing import refine_occluded_contact
+    from courtlens.pipeline.trajectory import observation_spans
+    timing_changes = []
+    original_frames = [ev['frame'] for ev in events]
+    spans = observation_spans(track, len(pts))
+    for i, ev in enumerate(events):
+        if ev['type'] != 'hit':
+            continue
+        f = ev['frame']
+        bounds = next(((a,b) for a,b in spans if a <= f <= b), None)
+        if bounds is None:
+            continue
+        prev = original_frames[i-1] if i else bounds[0]-1
+        nxt = original_frames[i+1] if i+1 < len(events) else bounds[1]+1
+        refined, audit = refine_occluded_contact(
+            pts, accepted, f, track['fps'], track['width'],
+            (max(bounds[0],prev+1),min(bounds[1],nxt-1)),
+            (prev+f)//2+1, (nxt+f)//2)
+        if audit is not None:
+            ev['frame'] = refined
+            ev.pop('court_x', None); ev.pop('court_y', None)
+            if mapper is not None:
+                # Inferred contact location; never insert it into the observed
+                # track. Event court coordinates retain their ground assumption.
+                ground = mapper.to_court(np.asarray([audit['contact_image_px']]))[0]
+                ev['court_x'], ev['court_y'] = map(float, ground)
+            timing_changes.append(audit)
+    wrist_holds = []
+    unreachable_hits = []
+    recovered_floors = []
+    if sport == 'padel' and players_file.exists():
+        from courtlens.pipeline.contact_context import filter_wrist_holds, filter_unreachable_hits
+        timing_map = {c['previous_frame']: c['frame'] for c in timing_changes}
+        events, wrist_holds = filter_wrist_holds(events, track, pframes, stride,
+            {timing_map.get(c['frame'], c['frame']) for c in service_context})
+        events, unreachable_hits = filter_unreachable_hits(events, track, pframes,
+            {timing_map.get(c['frame'], c['frame']) for c in service_context})
+        from courtlens.pipeline.contact_context import recover_suppressed_floors
+        additions, recovered_floors = recover_suppressed_floors(
+            events, suppressed_peaks, track, pframes, stride, mapper, spec)
+        events = sorted(events+additions, key=lambda e: e['frame'])
+    smooth_walls = []
+    if sport == 'padel' and experimental_wall_continuity:
+        from courtlens.pipeline.wall_continuity import filter_smooth_wall_apexes
+        events, smooth_walls = filter_smooth_wall_apexes(events, track)
+    # Defer raw-corroborated rejections until contextual classification ends.
+    # Removing a hit earlier can join unrelated same-player handling chains
+    # and erase neighboring real strokes and bounces.
+    raw_file = cdir / 'ball_raw.json'
+    if raw_file.exists():
+        raw_candidates = json.loads(raw_file.read_text()).get('candidates')
+        timing_map = {c['previous_frame']: c['frame'] for c in timing_changes}
+        events, raw_hit_evidence = filter_hit_evidence(events, track,
+            {timing_map.get(c['frame'], c['frame'])
+             for c in retyped + service_context + racket_launches},
+            candidates=raw_candidates, corroboration_only=True)
+        hit_evidence.extend(raw_hit_evidence)
+    late_floor_changes = []
+    if experimental_late_floor_timing:
+        from courtlens.pipeline.floor_timing import apply_late_floor_timing
+        late_floor_changes = apply_late_floor_timing(events, late_floor_proposals, pts, mapper)
+    overhead_gap_changes = []
+    if experimental_overhead_gaps and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.overhead_gaps import recover_overhead_gaps
+        events, overhead_gap_changes = recover_overhead_gaps(events, track, pframes, stride)
+    perspective_floor_changes = []
+    if experimental_perspective_floor and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.perspective_floor import recover_perspective_floors
+        additions, perspective_floor_changes = recover_perspective_floors(
+            events, track, pframes, stride, mapper, spec)
+        events = sorted(events + additions, key=lambda e: e["frame"])
+    pre_hit_floor_changes = []
+    if experimental_pre_hit_floor and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.bounce_hit_sequence import recover_pre_hit_floors
+        additions, pre_hit_floor_changes = recover_pre_hit_floors(
+            events, track, pframes, stride, mapper, spec)
+        events = sorted(events + additions, key=lambda e: e["frame"])
+    stable_hit_changes = []
+    if experimental_stable_hit_timing and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.hit_timing import refine_hits_after_floor
+        stable_hit_changes = refine_hits_after_floor(events, track, pframes, stride, mapper)
+    departure_hit_changes = []
+    departure_wall_changes = []
+    if experimental_departure_contacts and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.departure_contacts import refine_departure_contacts
+        events, departure_hit_changes, departure_wall_changes = refine_departure_contacts(
+            events, track, pframes, stride, mapper)
+    side_wall_changes = []
+    if experimental_side_wall_typing and sport == "padel" and players_file.exists() and pose is not None:
+        from courtlens.pipeline.wall_contacts import retype_side_wall_hits
+        side_wall_changes = retype_side_wall_hits(events, track, pframes, res, spec, stride)
+    wall_floor_changes = []
+    if experimental_wall_floor_sequence and sport == "padel" and players_file.exists() and pose is not None:
+        from courtlens.pipeline.wall_floor_sequence import retype_wall_floor_sequences
+        wall_floor_changes = retype_wall_floor_sequences(events, track, pframes, res, spec, stride, mapper)
+    low_volley_changes = []
+    if experimental_low_volleys and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.low_volleys import retype_low_volleys
+        low_volley_changes = retype_low_volleys(events, track, pframes, stride, spec.length/2)
+    corroborated_floor_changes = []
+    if experimental_corroborated_floors and sport == "padel" and players_file.exists() and raw_file.exists():
+        from courtlens.pipeline.corroborated_floor import retype_corroborated_floors
+        corroborated_floor_changes = retype_corroborated_floors(
+            events, track, json.loads(raw_file.read_text()).get('candidates'), pframes, stride, mapper, spec)
+    launch_apex_changes = []
+    if experimental_launch_apexes and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.launch_apex import filter_launch_apexes
+        events, launch_apex_changes = filter_launch_apexes(events, track, pframes, stride)
+    release_apex_changes = []
+    if experimental_release_apexes and sport == "padel" and players_file.exists():
+        from courtlens.pipeline.release_apex import filter_release_apexes
+        events, release_apex_changes = filter_release_apexes(events, track, pframes, stride)
+    floor_apex_changes = []
+    if experimental_floor_apexes and sport == "padel" and pose is not None:
+        from courtlens.pipeline.floor_apex import filter_floor_apexes
+        events, floor_apex_changes = filter_floor_apexes(events, track, res, spec)
+    service_apex_changes = []
+    if experimental_service_apexes and sport == 'padel' and pose is not None and players_file.exists():
+        from courtlens.pipeline.service_apex import filter_service_apexes
+        events, service_apex_changes = filter_service_apexes(events, track,
+            json.loads(raw_file.read_text()).get('candidates') if raw_file.exists() else None,
+            pframes, stride, res, spec, boundary_hit_changes)
     on_progress(0.7)
+
+    receiver_return_changes = []
+    if experimental_receiver_returns and sport == 'padel' and players_file.exists() and raw_file.exists():
+        from courtlens.pipeline.receiver_return_contacts import refine_receiver_returns
+        with session() as s:
+            protected = [ev.frame for ev in s.exec(select(Event).where(
+                Event.clip_id == clip_id, Event.source != 'auto'))]
+        events, receiver_return_changes = refine_receiver_returns(events, track,
+            json.loads(raw_file.read_text()).get('candidates'), pframes, stride,
+            spec, boundary_hit_changes, protected)
 
     with session() as s:
         reviewed = [
@@ -679,6 +948,70 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         print(f"[detect_events] {clip_id}: {len(events) - len(kept)} auto "
               f"events suppressed by {len(reviewed)} reviewed frames")
     events = kept
+    kept_frames = {ev["frame"] for ev in kept if ev["type"] == "hit"}
+    retimed_frames = {c["previous_frame"]: c["frame"] for c in timing_changes}
+    for change in stable_hit_changes + departure_hit_changes:
+        old, new = change["previous_frame"], change["frame"]
+        retimed_frames = {key: new if value == old else value for key, value in retimed_frames.items()}
+        retimed_frames[old] = new
+    floor_retimed_frames = {c['previous_frame']:c['frame'] for c in late_floor_changes}
+    # Keep service boundaries attached to their event if timing moved it.
+    for contact in service_context + retyped + racket_launches:
+        contact["frame"] = retimed_frames.get(contact["frame"], contact["frame"])
+    if sport == 'padel' and players_file.exists():
+        from courtlens.pipeline.service_sequence import service_sequences
+        established = {c['frame'] for c in service_context}
+        service_context.extend(c for c in service_sequences(
+            kept, track, pframes, stride, spec.length/2, spec.serve_min_from_net)
+            if c['frame'] not in established)
+        if experimental_service_boundary_hits and raw_file.exists():
+            from courtlens.pipeline.boundary_service_context import boundary_services
+            established = {c['frame'] for c in service_context}
+            service_context.extend(c for c in boundary_services(
+                kept, track, json.loads(raw_file.read_text()).get('candidates'),
+                pframes, stride, boundary_hit_changes, spec.length/2, spec.serve_min_from_net)
+                if c['frame'] not in established)
+    (cdir / "event_context.json").write_text(json.dumps({
+        **({'experimental_service_boundary_speeds': True}
+           if experimental_service_boundary_speeds else {}),
+        **({'handling_departures': handling_departures} if experimental_handling_departures else {}),
+        **({'service_departures': service_departures} if experimental_service_departures else {}),
+        **({'low_volleys': low_volley_changes} if experimental_low_volleys else {}),
+        **({'corroborated_floors': corroborated_floor_changes} if experimental_corroborated_floors else {}),
+        **({'launch_apexes': launch_apex_changes} if experimental_launch_apexes else {}),
+        **({'racket_wall_conflicts': racket_wall_changes} if experimental_racket_wall_conflicts else {}),
+        **({'release_apexes': release_apex_changes} if experimental_release_apexes else {}),
+        **({'floor_apexes': floor_apex_changes} if experimental_floor_apexes else {}),
+        **({'service_apexes': service_apex_changes} if experimental_service_apexes else {}),
+        **({'receiver_returns': receiver_return_changes} if experimental_receiver_returns else {}),
+        **({'boundary_hits': boundary_hit_changes}
+           if experimental_boundary_hits or experimental_service_boundary_hits else {}),
+        "service_launches": [c for c in service_context if c["frame"] in kept_frames],
+        "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
+        "retyped_contacts": retyped,
+        "floor_retyped_contacts": floor_retyped,
+        "recovered_floor_contacts": [c for c in recovered_floors if any(
+            e['frame'] == c['frame'] and e['type'] == 'floor_bounce' for e in kept)],
+        "timing_changes": timing_changes,
+        "late_floor_timing": late_floor_changes,
+        "overhead_gaps": overhead_gap_changes,
+        "perspective_floors": perspective_floor_changes,
+        "pre_hit_floors": pre_hit_floor_changes,
+        "stable_hit_timing": stable_hit_changes,
+        "departure_hit_timing": departure_hit_changes,
+        "departure_wall_continuity": departure_wall_changes,
+        "side_wall_typing": side_wall_changes,
+        "wall_floor_sequence": wall_floor_changes,
+        "wrist_holds": wrist_holds,
+        "unreachable_hits": unreachable_hits,
+        "hit_evidence": hit_evidence,
+        "smooth_wall_apexes": smooth_walls,
+        "suppressed_candidates": [e for e in before_context if not any(
+            k["frame"] == (retimed_frames.get(e["frame"], e["frame"])
+                           if e["type"] == "hit" else floor_retimed_frames.get(e['frame'], e['frame'])
+                           if e['type'] == 'floor_bounce' else e['frame'])
+            and k["type"] == e["type"] for k in kept)],
+    }))
 
     n_shots = compute_shots(clip_id)
     on_progress(1.0)
