@@ -8,7 +8,7 @@ from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.db import clip_events, session
-from courtlens.db.models import Rally, Shot
+from courtlens.db.models import Clip, Rally, Shot
 from courtlens.court.spec import get_spec
 from courtlens.effects.impact import ImpactDrawer
 from courtlens.effects.minimap_pip import MinimapPip
@@ -25,6 +25,9 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     points = track["points"]
 
     with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is None or clip.analytics_stale:
+            raise ValueError("analysis must be rebuilt before rendering")
         events = list(s.exec(clip_events(clip_id)))
         shots = list(s.exec(select(Shot).where(Shot.clip_id == clip_id)))
         rallies = list(
@@ -82,7 +85,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         if any(p.get("kps") for v in players["frames"].values() for p in v):
             pose = PoseOverlay(players, get_spec(sport).length / 2,
                                track["width"])
-    timeline = score_timeline([r.winner for r in rallies])
+    timeline = score_timeline([r.winner for r in rallies],
+                              golden_point=clip.golden_point, best_of=clip.best_of)
     scoreboard = ScoreboardDrawer(
         [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
     )

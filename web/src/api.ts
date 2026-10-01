@@ -16,7 +16,7 @@ export interface Job {
   id: string;
   clip_id: string;
   stage: string;
-  status: "pending" | "running" | "done" | "error";
+  status: "pending" | "running" | "cancelling" | "cancelled" | "done" | "error";
   progress: number;
   error: string | null;
   created_at: string;
@@ -189,6 +189,9 @@ export interface RallyScore {
 }
 
 export interface ScoreData {
+  golden_point: boolean;
+  best_of: number;
+  stale: boolean;
   rallies: RallyScore[];
   final: ScoreSnapshot | null;
 }
@@ -230,7 +233,10 @@ export const api = {
   getClip: (id: string) => fetch(`/api/clips/${id}`).then((r) => json<Clip>(r)),
   clipJobs: (id: string) =>
     fetch(`/api/clips/${id}/jobs`).then((r) => json<Job[]>(r)),
-  deleteClip: (id: string) => fetch(`/api/clips/${id}`, { method: "DELETE" }),
+  deleteClip: async (id: string) => {
+    const r = await fetch(`/api/clips/${id}`, { method: "DELETE" });
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  },
   uploadClip: (file: File) => {
     const form = new FormData();
     form.append("file", file);
@@ -276,10 +282,14 @@ export const api = {
     ),
   rerender: (id: string) =>
     fetch(`/api/clips/${id}/render`, { method: "POST" }).then((r) => json<Job>(r)),
-  getScore: (id: string, goldenPoint = true, bestOf = 3) =>
-    fetch(
-      `/api/clips/${id}/score?golden_point=${goldenPoint}&best_of=${bestOf}`,
-    ).then((r) => json<ScoreData>(r)),
+  getScore: (id: string) =>
+    fetch(`/api/clips/${id}/score`).then((r) => json<ScoreData>(r)),
+  updateScoreSettings: (id: string, golden_point: boolean, best_of: number) =>
+    fetch(`/api/clips/${id}/score/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ golden_point, best_of }),
+    }).then((r) => json<ScoreData>(r)),
   heatmapUrl: (id: string, player?: string, v?: number) => {
     const q = [
       player && `player=${player}`,

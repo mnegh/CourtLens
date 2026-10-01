@@ -802,7 +802,7 @@ function HighlightsCard({
   const exporting =
     exportJob?.status === "pending" || exportJob?.status === "running";
   const busy = jobs.some(
-    (j) => j.status === "pending" || j.status === "running",
+    (j) => j.status === "pending" || j.status === "running" || j.status === "cancelling",
   );
 
   // refetch when the export job settles (or on clip switch)
@@ -908,7 +908,11 @@ export default function AnalysisView({
   const [error, setError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
+  const busy = jobs.some((j) => j.status === "pending" || j.status === "running" || j.status === "cancelling");
+  const settledJobs = jobs
+    .filter((j) => j.status === "done" || j.status === "error" || j.status === "cancelled")
+    .map((j) => `${j.id}:${j.status}`)
+    .join(",");
   const running = jobs.find((j) => j.status === "running") ?? null;
   const fps = track?.fps ?? clip.fps ?? 30;
   const total = clip.frame_count ?? track?.points.length ?? 1;
@@ -933,13 +937,13 @@ export default function AnalysisView({
   }, [clip.id]);
 
   useEffect(() => {
+    reload();
     if (!busy) {
-      reload();
       // artifact files (heatmaps etc.) may have been rewritten — bump the
       // cache-buster their URLs carry
       setArtVer((v) => v + 1);
     }
-  }, [busy, reload]);
+  }, [busy, settledJobs, reload]);
 
   useEffect(() => {
     // FastAPI @router.get routes don't answer HEAD (404), so probe with a
@@ -962,7 +966,7 @@ export default function AnalysisView({
       alive = false;
       ctrl.abort();
     };
-  }, [clip.id, busy]);
+  }, [clip.id, busy, artVer]);
 
   useEffect(() => {
     // timeupdate fires ~4x/s — too coarse for the live minimap dots and the
@@ -1205,7 +1209,7 @@ export default function AnalysisView({
         </section>
 
         {/* ============ SCORE & RALLIES ============ */}
-        <ScoreRallies clipId={clip.id} fps={fps} onSeek={seek} />
+        <ScoreRallies refresh={artVer} clipId={clip.id} fps={fps} onSeek={seek} />
 
         {/* ============ SHOT TABLE ============ */}
         <section className="section" data-screen-label="Shot table">
@@ -1258,9 +1262,10 @@ export default function AnalysisView({
             reloadKey={artVer}
             onSeek={seek}
             onReviewed={() => {
-              setDirty(true);
-              api.listEvents(clip.id).then(setEvents);
-              api.listShots(clip.id).then(setShots);
+              setDirty(false);
+              onJobStarted();
+              reload();
+              setArtVer((v) => v + 1);
             }}
           />
         )}
@@ -1277,8 +1282,10 @@ export default function AnalysisView({
               if (seekTo != null) {
                 seek(seekTo);
               } else {
-                setDirty(true);
+                setDirty(false);
+                onJobStarted();
                 reload();
+                setArtVer((v) => v + 1);
               }
             }}
           />

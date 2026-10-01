@@ -63,14 +63,22 @@ def _run_ffmpeg_with_progress(
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        if line.startswith("out_time_us=") and duration_s > 0:
-            try:
-                done_s = int(line.split("=", 1)[1]) / 1e6
+    try:
+        for line in proc.stdout:
+            if line.startswith("out_time_us=") and duration_s > 0:
+                try:
+                    done_s = int(line.split("=", 1)[1]) / 1e6
+                except ValueError:
+                    continue
                 on_progress(min(done_s / duration_s, 1.0))
-            except ValueError:
-                pass
-    proc.wait()
+        proc.wait()
+    except BaseException:
+        # A cancelled stage must stop its encoder before releasing the clip.
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
     if proc.returncode != 0:
         stderr = proc.stderr.read() if proc.stderr else ""
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {stderr[-2000:]}")

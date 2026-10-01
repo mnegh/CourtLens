@@ -2,16 +2,16 @@ import json
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from courtlens.config import clip_dir
 from courtlens.court.calibrate import CourtMapper
 from courtlens.court.spec import get_spec
-from courtlens.db import REAL_SOURCES, session
-from courtlens.db.models import Calibration, Event, Job, Shot
+from courtlens.db import REAL_SOURCES, session, write_session
+from courtlens.db.models import Calibration, Clip, Event, Job, Shot
+from courtlens.api.lifecycle import require_idle, enqueue_refresh
 from courtlens.pipeline.review import REASONS, flag_events
-from courtlens.pipeline.speed import compute_shots
 
 router = APIRouter(prefix="/api", tags=["events"])
 
@@ -24,7 +24,7 @@ def _court_pos(clip_id: str, frame: int) -> tuple[float | None, float | None]:
     if not track_f.exists():
         return None, None
     track = json.loads(track_f.read_text())
-    if frame >= len(track["points"]) or track["points"][frame] is None:
+    if frame < 0 or frame >= len(track["points"]) or track["points"][frame] is None:
         return None, None
     with session() as s:
         cal = s.exec(
@@ -48,29 +48,38 @@ def list_events(clip_id: str) -> list[Event]:
 
 
 class EventCreate(BaseModel):
-    frame: int
+    frame: int = Field(ge=0)
     type: str
+
+
+def _validate_frame(clip: Clip, frame: int) -> None:
+    if clip.frame_count is None:
+        raise HTTPException(409, "clip not ingested yet")
+    if not 0 <= frame < clip.frame_count:
+        raise HTTPException(422, f"frame must be between 0 and {clip.frame_count - 1}")
 
 
 @router.post("/clips/{clip_id}/events", status_code=201)
 def create_event(clip_id: str, req: EventCreate) -> Event:
     if req.type not in EVENT_TYPES:
         raise HTTPException(422, f"type must be one of {sorted(EVENT_TYPES)}")
-    cx, cy = _court_pos(clip_id, req.frame)
-    with session() as s:
+    with write_session() as s:
+        clip = require_idle(s, clip_id)
+        _validate_frame(clip, req.frame)
+        cx, cy = _court_pos(clip_id, req.frame)
         ev = Event(
             clip_id=clip_id, frame=req.frame, type=req.type,
             confidence=1.0, source="manual", court_x=cx, court_y=cy,
         )
         s.add(ev)
+        enqueue_refresh(s, clip)
         s.commit()
         s.refresh(ev)
-    compute_shots(clip_id)
     return ev
 
 
 class EventUpdate(BaseModel):
-    frame: int | None = None
+    frame: int | None = Field(default=None, ge=0)
     type: str | None = None
 
 
@@ -78,22 +87,28 @@ class EventUpdate(BaseModel):
 def update_event(event_id: str, req: EventUpdate) -> Event:
     if req.type is not None and req.type not in EVENT_TYPES:
         raise HTTPException(422, f"type must be one of {sorted(EVENT_TYPES)}")
-    with session() as s:
+    with write_session() as s:
         ev = s.get(Event, event_id)
         if ev is None:
             raise HTTPException(404, "event not found")
+        clip = require_idle(s, ev.clip_id)
+        _validate_frame(clip, req.frame if req.frame is not None else ev.frame)
+        changed = (ev.source == "rejected" or
+                   (req.frame is not None and req.frame != ev.frame) or
+                   (req.type is not None and req.type != ev.type))
         if req.frame is not None:
             ev.frame = req.frame
             ev.court_x, ev.court_y = _court_pos(ev.clip_id, ev.frame)
         if req.type is not None:
             ev.type = req.type
+        if changed:
+            ev.player = ev.player_id = None
+            enqueue_refresh(s, clip)
         ev.source = "manual"  # human-touched: survives re-analysis, trains the classifier
         ev.confidence = 1.0
         s.add(ev)
         s.commit()
         s.refresh(ev)
-        clip_id = ev.clip_id
-    compute_shots(clip_id)
     return ev
 
 
@@ -102,27 +117,29 @@ def delete_event(event_id: str) -> None:
     """Hard delete — for undoing your own manual additions. To tell the
     model an auto event is wrong, reject it instead: that keeps the row as
     a negative training example."""
-    with session() as s:
+    with write_session() as s:
         ev = s.get(Event, event_id)
         if ev is None:
             raise HTTPException(404, "event not found")
-        clip_id = ev.clip_id
+        clip = require_idle(s, ev.clip_id)
+        if ev.source != "rejected":
+            enqueue_refresh(s, clip)
         s.delete(ev)
         s.commit()
-    compute_shots(clip_id)
 
 
 def _review(event_id: str, source: str) -> Event:
-    with session() as s:
+    with write_session() as s:
         ev = s.get(Event, event_id)
         if ev is None:
             raise HTTPException(404, "event not found")
+        clip = require_idle(s, ev.clip_id)
+        if (ev.source == "rejected") != (source == "rejected"):
+            enqueue_refresh(s, clip)
         ev.source = source
         s.add(ev)
         s.commit()
         s.refresh(ev)
-        clip_id = ev.clip_id
-    compute_shots(clip_id)
     return ev
 
 
@@ -190,6 +207,9 @@ def review_queue(clip_id: str) -> dict:
 @router.get("/clips/{clip_id}/shots")
 def list_shots(clip_id: str) -> list[Shot]:
     with session() as s:
+        clip = s.get(Clip, clip_id)
+        if clip is not None and clip.analytics_stale:
+            return []
         return list(
             s.exec(
                 select(Shot).where(Shot.clip_id == clip_id).order_by(Shot.hit_frame)
@@ -200,15 +220,10 @@ def list_shots(clip_id: str) -> list[Shot]:
 @router.post("/clips/{clip_id}/render", status_code=202)
 def rerender(clip_id: str) -> Job:
     """Re-render effects after event edits (no GPU re-inference)."""
-    with session() as s:
-        active = s.exec(
-            select(Job).where(
-                Job.clip_id == clip_id,
-                Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
-            )
-        ).first()
-        if active:
-            raise HTTPException(409, f"job {active.stage} already {active.status}")
+    with write_session() as s:
+        clip = require_idle(s, clip_id)
+        if clip.analytics_stale:
+            raise HTTPException(409, "analysis is stale — run analysis first")
         job = Job(clip_id=clip_id, stage="render_fx")
         s.add(job)
         s.commit()

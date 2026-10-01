@@ -525,7 +525,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if ev["type"] == "wall_bounce"
             and (
                 pose is None
-                or ray_hits_wall(pts[ev["frame"]], *pose, spec=spec)
+                or ray_hits_wall(pts[ev["frame"]], *pose, spec=get_spec(sport))
                 is not None
             )
         ]

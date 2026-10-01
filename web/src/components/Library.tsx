@@ -53,7 +53,7 @@ function ClipCard({
   const [thumbOk, setThumbOk] = useState(true);
 
   const byStage = lastJobPerStage(jobs);
-  const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
+  const busy = jobs.some((j) => j.status === "pending" || j.status === "running" || j.status === "cancelling");
   const failedJob = jobs.find((j) => j.status === "error");
   const analyzed = byStage.has("detect_ball");
   const needsAnalysis = clip.status === "ready" && !analyzed && !busy;

@@ -90,6 +90,9 @@ def _speed_summary(shots: list[Shot]) -> dict:
 @router.get("/clips/{clip_id}/stats")
 def clip_stats(clip_id: str) -> dict:
     with session() as s:
+        current_clip = s.get(Clip, clip_id)
+        if current_clip is not None and current_clip.analytics_stale:
+            raise HTTPException(409, "analysis is being rebuilt")
         cal = s.exec(
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()

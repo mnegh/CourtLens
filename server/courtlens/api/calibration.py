@@ -10,8 +10,9 @@ from sqlmodel import select
 from courtlens.config import clip_dir
 from courtlens.court.calibrate import calibrate, mirror_labels, visible_court_polygon
 from courtlens.court.spec import get_spec
-from courtlens.db import session
-from courtlens.db.models import Calibration, Clip
+from courtlens.db import session, write_session
+from courtlens.db.models import Calibration, Clip, Job
+from courtlens.api.lifecycle import require_idle, invalidate_analysis
 from courtlens.pipeline.ingest import _tool
 
 router = APIRouter(prefix="/api", tags=["calibration"])
@@ -171,7 +172,14 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
     # corrected labels so the UI and result stay consistent.
     points = mirror_labels(spec, req.points) if result.flipped else req.points
 
-    with session() as s:
+    with write_session() as s:
+        clip = require_idle(s, clip_id)
+        cdir = clip_dir(clip_id)
+        had_analysis = (cdir / "ball_raw.json").exists() or (cdir / "track.json").exists()
+        if had_analysis:
+            invalidate_analysis(s, clip, geometry=True)
+            stage = "detect_players" if (cdir / "ball_raw.json").exists() else "detect_ball"
+            s.add(Job(clip_id=clip_id, stage=stage))
         # One active calibration per clip: replace any previous one.
         for old in s.exec(select(Calibration).where(Calibration.clip_id == clip_id)):
             s.delete(old)
@@ -184,6 +192,7 @@ def create_calibration(clip_id: str, req: CalibrationRequest) -> dict:
         s.add(cal)
         s.commit()
         s.refresh(cal)
+        s.refresh(clip)
 
     return {"id": cal.id, "clip_id": clip_id, "sport": req.sport,
             "points": points, **asdict(result),

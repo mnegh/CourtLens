@@ -286,10 +286,10 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     with session() as s:
         old = list(s.exec(select(Rally).where(Rally.clip_id == clip_id)))
         # preserve manual winners when the rally span still roughly matches
-        manual: list[tuple[int, int, str]] = [
+        manual: list[tuple[int, int, str | None]] = [
             (r.start_frame, r.end_frame, r.winner)
             for r in old
-            if r.winner is not None and r.winner_source == "manual"
+            if r.winner_source == "manual"
         ]
         for r in old:
             s.delete(r)
@@ -349,6 +349,11 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             )
             n_in_box += bool(shot.serve_in_box)
             s.add(shot)
+        from courtlens.db.models import Clip
+        clip = s.get(Clip, clip_id)
+        if clip is not None:
+            clip.analytics_stale = False
+            s.add(clip)
         s.commit()
     on_progress(1.0)
     print(f"[segment_rallies] {clip_id}: {len(new)} rallies, "

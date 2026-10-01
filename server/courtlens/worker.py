@@ -4,6 +4,7 @@ Run as a separate process (`make worker`). A single worker serializes GPU
 work naturally; the API process only enqueues jobs.
 """
 
+import fcntl
 import time
 import traceback
 from datetime import datetime, timezone
@@ -11,7 +12,8 @@ from pathlib import Path
 
 from sqlmodel import select
 
-from courtlens.db import init_db, session
+from courtlens.config import DATA_DIR
+from courtlens.db import init_db, session, write_session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
 from courtlens.pipeline import (
@@ -33,9 +35,17 @@ def _detect_ball(clip_id, on_progress):
     return ball_detect.run(clip_id, on_progress)
 
 
+def _refresh_shots(clip_id, on_progress):
+    from courtlens.pipeline.speed import compute_shots
+    compute_shots(clip_id)
+    on_progress(1.0)
+    return {}
+
+
 # stage name -> callable(clip_id, on_progress) -> metadata dict for the Clip row
 STAGES = {
     "ingest": ingest.run,
+    "refresh_shots": _refresh_shots,
     "detect_ball": _detect_ball,
     "detect_players": players.run,
     "build_track": tracking.run,
@@ -50,6 +60,7 @@ STAGES = {
 
 # Stage to auto-enqueue when one finishes.
 CHAIN = {
+    "refresh_shots": "infer_spin",
     "detect_ball": "detect_players",
     "detect_players": "build_track",
     "build_track": "detect_events",
@@ -86,7 +97,7 @@ def _claim_next_job() -> Job | None:
             "worker picks up the new code (restart me)."
         )
         raise SystemExit(3)
-    with session() as s:
+    with write_session() as s:
         job = s.exec(
             select(Job).where(Job.status == "pending").order_by(Job.created_at)
         ).first()
@@ -126,7 +137,7 @@ def _update_clip(clip_id: str, **fields) -> None:
 def _job_cancelled(job_id: str) -> bool:
     with session() as s:
         job = s.get(Job, job_id)
-        return job is not None and job.status == "cancelled"
+        return job is None or job.status in ("cancelling", "cancelled")
 
 
 def _run_job(job: Job) -> None:
@@ -140,12 +151,12 @@ def _run_job(job: Job) -> None:
 
     def on_progress(p: float) -> None:
         # the progress callback doubles as the cancellation checkpoint: the
-        # API flips the job row to "cancelled" and the stage aborts at its
+        # API flips the job row to "cancelling" and the stage aborts at its
         # next progress report (stages report often; model-load stretches
         # are the only multi-second blind spots)
         nonlocal last_written, last_check
         now = time.monotonic()
-        if now - last_check >= CANCEL_CHECK_S:
+        if p >= 1.0 or now - last_check >= CANCEL_CHECK_S:
             last_check = now
             if _job_cancelled(job.id):
                 raise JobCancelled()
@@ -154,43 +165,102 @@ def _run_job(job: Job) -> None:
             _update_job(job.id, progress=p)
 
     try:
+        if _job_cancelled(job.id):
+            raise JobCancelled()
         clip_fields = stage_fn(job.clip_id, on_progress) or {}
-        clip_fields.setdefault("status", STAGE_DONE_STATUS.get(job.stage, "ready"))
-        _update_clip(job.clip_id, **clip_fields)
-        _update_job(job.id, status="done", progress=1.0)
-        print(f"[worker] {job.stage} done for clip {job.clip_id}")
-        next_stage = CHAIN.get(job.stage)
-        if next_stage:
-            with session() as s:
+        # Commit completion and chain insertion together with the cancel check.
+        with write_session() as s:
+            current = s.get(Job, job.id)
+            clip = s.get(Clip, job.clip_id)
+            if current is None or current.status != "running" or clip is None:
+                raise JobCancelled()
+            clip_fields.setdefault("status", STAGE_DONE_STATUS.get(job.stage, "ready"))
+            for key, value in clip_fields.items():
+                setattr(clip, key, value)
+            current.status = "done"
+            current.progress = 1.0
+            current.updated_at = datetime.now(timezone.utc)
+            s.add(clip)
+            s.add(current)
+            next_stage = CHAIN.get(job.stage)
+            if next_stage:
                 s.add(Job(clip_id=job.clip_id, stage=next_stage))
-                s.commit()
+            s.commit()
+        print(f"[worker] {job.stage} done for clip {job.clip_id}")
     except JobCancelled:
-        # status is already "cancelled" (the API set it); the chain stops
-        # here and the clip goes back to usable
-        _update_clip(job.clip_id, status="ready")
-        print(f"[worker] {job.stage} cancelled for clip {job.clip_id}")
+        _finish_cancel(job)
     except Exception as e:
         traceback.print_exc()
-        if _job_cancelled(job.id):
-            # a cancel that landed mid-stage can surface as an arbitrary
-            # error (killed subprocess, half-written artifact) — honor it
-            _update_clip(job.clip_id, status="ready")
-            print(f"[worker] {job.stage} cancelled for clip {job.clip_id}")
-            return
-        _update_clip(job.clip_id, status="error")
-        _update_job(job.id, status="error", error=str(e)[:2000])
+        with write_session() as s:
+            current = s.get(Job, job.id)
+            clip = s.get(Clip, job.clip_id)
+            if current is not None:
+                cancelled = current.status in ("cancelling", "cancelled")
+                current.status = "cancelled" if cancelled else "error"
+                current.error = None if cancelled else str(e)[:2000]
+                current.updated_at = datetime.now(timezone.utc)
+                s.add(current)
+                if clip is not None:
+                    clip.status = "ready" if cancelled and job.stage != "ingest" else "error"
+                    s.add(clip)
+            s.commit()
+
+
+def _finish_cancel(job: Job) -> None:
+    with write_session() as s:
+        current = s.get(Job, job.id)
+        if current is not None:
+            current.status = "cancelled"
+            current.updated_at = datetime.now(timezone.utc)
+            s.add(current)
+        clip = s.get(Clip, job.clip_id)
+        if clip is not None:
+            clip.status = "error" if job.stage == "ingest" else "ready"
+            s.add(clip)
+        s.commit()
+    print(f"[worker] {job.stage} cancelled for clip {job.clip_id}")
+
+
+def _recover_jobs() -> None:
+    """Only the process holding the worker lock may recover interrupted work.
+
+    Retry the interrupted stage from its beginning; stages replace their
+    artifacts. A committed completion already has its successor in the DB.
+    """
+    with write_session() as s:
+        for job in s.exec(select(Job).where(Job.status.in_(("running", "cancelling")))):
+            cancelling = job.status == "cancelling"
+            job.status = "cancelled" if cancelling else "pending"
+            job.progress = 0.0
+            job.updated_at = datetime.now(timezone.utc)
+            s.add(job)
+            clip = s.get(Clip, job.clip_id)
+            if clip is not None:
+                clip.status = ("error" if job.stage == "ingest" else "ready") if cancelling else (
+                    "ingesting" if job.stage == "ingest" else "ready"
+                )
+                s.add(clip)
+        s.commit()
 
 
 def main() -> None:
     init_db()
-    print("[worker] started, polling for jobs")
-    while True:
-        job = _claim_next_job()
-        if job is None:
-            time.sleep(POLL_INTERVAL_S)
-            continue
-        print(f"[worker] running {job.stage} for clip {job.clip_id}")
-        _run_job(job)
+    # The application supports one GPU worker. Holding an OS lock makes
+    # startup recovery safe even if a second worker is accidentally launched.
+    with open(DATA_DIR / "worker.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("another worker is already running")
+        _recover_jobs()
+        print("[worker] started, polling for jobs")
+        while True:
+            job = _claim_next_job()
+            if job is None:
+                time.sleep(POLL_INTERVAL_S)
+                continue
+            print(f"[worker] running {job.stage} for clip {job.clip_id}")
+            _run_job(job)
 
 
 if __name__ == "__main__":

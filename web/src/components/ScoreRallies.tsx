@@ -39,25 +39,41 @@ export default function ScoreRallies({
   clipId,
   fps,
   onSeek,
+  refresh,
 }: {
+  refresh: number;
   clipId: string;
   fps: number;
   onSeek: (frame: number) => void;
 }) {
   const [score, setScore] = useState<ScoreData | null>(null);
-  const [golden, setGolden] = useState(true);
-  const [bestOf, setBestOf] = useState(3);
+  const golden = score?.golden_point ?? true;
+  const bestOf = score?.best_of ?? 3;
+  const [saving, setSaving] = useState(false);
   const [selIdx, setSelIdx] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     api
-      .getScore(clipId, golden, bestOf)
+      .getScore(clipId)
       .then(setScore)
       .catch((e) => setError(String(e)));
-  }, [clipId, golden, bestOf]);
+  }, [clipId]);
 
-  useEffect(reload, [reload]);
+  useEffect(reload, [reload, refresh]);
+
+  const saveSettings = async (nextGolden: boolean, nextBestOf: number) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      setScore(await api.updateScoreSettings(clipId, nextGolden, nextBestOf));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   if (!score || score.rallies.length === 0) {
     return (
@@ -65,7 +81,7 @@ export default function ScoreRallies({
         <div className="section-pad">
           <h2 className="section-title">SCORE &amp; RALLIES</h2>
           <div className="panel-empty">
-            No rallies segmented yet — run analysis first.
+            {score?.stale ? "Analysis needs rebuilding. Run analysis if no job is active." : "No rallies segmented yet — run analysis first."}
           </div>
         </div>
       </section>
@@ -105,13 +121,14 @@ export default function ScoreRallies({
           {rallies.length} rallies · {confirmed} confirmed
         </span>
         <div className="spacer" />
-        <Toggle on={golden} onToggle={() => setGolden(!golden)} label="Golden point" />
+        <Toggle on={golden} onToggle={() => saveSettings(!golden, bestOf)} label="Golden point" />
         <div className="seg">
           {[3, 5].map((n) => (
             <button
               key={n}
               className={bestOf === n ? "active" : ""}
-              onClick={() => setBestOf(n)}
+              disabled={saving}
+              onClick={() => saveSettings(golden, n)}
             >
               Best of {n}
             </button>

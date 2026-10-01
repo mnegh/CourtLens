@@ -6,7 +6,7 @@ import Library from "./components/Library";
 import { Seg } from "./components/ui";
 
 function statusChip(clip: Clip, jobs: Job[]): { cls: string; label: string } {
-  const busy = jobs.some((j) => j.status === "pending" || j.status === "running");
+  const busy = jobs.some((j) => j.status === "pending" || j.status === "running" || j.status === "cancelling");
   if (clip.status === "error") return { cls: "error", label: "ERROR" };
   if (busy) return { cls: "analyzing", label: "ANALYZING" };
   if (clip.status === "ingesting") return { cls: "ingesting", label: "INGESTING" };
@@ -114,9 +114,13 @@ export default function App() {
   };
 
   const handleDelete = async (id: string) => {
-    await api.deleteClip(id);
-    if (openId === id) setOpenId(null);
-    bumpPoll();
+    try {
+      await api.deleteClip(id);
+      if (openId === id) setOpenId(null);
+      bumpPoll();
+    } catch (e) {
+      window.alert(String(e));
+    }
   };
 
   const handleAnalyze = async (id: string) => {

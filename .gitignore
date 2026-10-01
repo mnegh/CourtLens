@@ -1,4 +1,9 @@
+# Local datasets, videos, annotations, model weights and experiment outputs.
 data/
+# Generated source images, dataset snapshots and verification artifacts.
+# Existing tracked reference notes remain versioned; regression fixtures live
+# separately in server/tests/fixtures/ and must stay available to the tests.
+/docs/verify/
 .venv/
 __pycache__/
 *.pyc

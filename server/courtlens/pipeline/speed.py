@@ -34,15 +34,6 @@ MAX_PLAUSIBLE_KMH = 220.0
 # Below this the track is not following a just-hit ball (stuck on a distractor
 # or a stationary interpolation) — no shot leaves the racket this slow.
 MIN_PLAUSIBLE_KMH = 5.0
-# Shot columns written by LATER stages (infer_spin, classify_strokes,
-# segment_rallies). compute_shots rebuilds its rows from the events, so it
-# carries these across for hits that survive rather than resetting them.
-CARRIED_FIELDS = (
-    "speed_kmh_3d", "spin", "spin_confidence", "net_clearance_m",
-    "is_serve", "serve_in_box", "stroke", "stroke_confidence",
-)
-
-
 # NOTE: the post-hit window deliberately ignores segment boundaries — racket
 # contact usually occludes the ball for a frame or two, splitting the track
 # exactly at the hit. The window is bounded by the NEXT EVENT instead.
@@ -59,20 +50,48 @@ def compute_shots(clip_id: str) -> int:
     # bias sits exactly at segment starts, which post-hit windows usually are;
     # the velocity fit averages the jitter out itself
     points = track.get("points_raw") or track["points"]
-    segments, fps = track["segments"], track["fps"]
+    fps = track["fps"]
 
     mapper = None
+    net_y = 10.0
+    pdata_path = cdir / "players.json"
+    pdata = json.loads(pdata_path.read_text()) if pdata_path.exists() else {}
+    pframes = {int(k): v for k, v in pdata.get("frames", {}).items()}
+    stride = pdata.get("stride", 3)
     with session() as s:
         cal = s.exec(
             select(Calibration).where(Calibration.clip_id == clip_id)
         ).first()
         if cal:
+            from courtlens.court.spec import get_spec
+            net_y = get_spec(cal.sport).length / 2
             mapper = CourtMapper(json.loads(cal.result_json))
         all_events = list(
             s.exec(
                 clip_events(clip_id)
             )
         )
+        # Reviewed rows survive detection, but their geometry/attribution
+        # must follow a new calibration, track, or manually moved frame.
+        for ev in all_events:
+            if ev.source == "auto":
+                continue
+            ev.court_x = ev.court_y = None
+            ev.player = ev.player_id = None
+            if mapper is not None and 0 <= ev.frame < len(points) and points[ev.frame] is not None:
+                xy = mapper.to_court(np.array([points[ev.frame]]))[0]
+                ev.court_x, ev.court_y = map(float, xy)
+                if ev.type == "hit":
+                    nearby = [p for f in range(ev.frame - 2 * stride, ev.frame + 2 * stride + 1)
+                              for p in pframes.get(f, [])]
+                    best = min(nearby, key=lambda p: float(np.linalg.norm(np.array(p["feet_court"]) - xy)), default=None)
+                    if best is not None and np.linalg.norm(np.array(best["feet_court"]) - xy) < 6.0:
+                        ev.player = "near" if best["feet_court"][1] < net_y else "far"
+                        ev.player_id = best.get("pid")
+            s.add(ev)
+        s.commit()
+        for ev in all_events:
+            s.refresh(ev)
     hits = [ev for ev in all_events if ev.type == "hit"]
     event_frames = sorted(ev.frame for ev in all_events)
 
@@ -88,7 +107,7 @@ def compute_shots(clip_id: str) -> int:
         next_ev = next((f for f in event_frames if f > hit.frame + 2), None)
         if next_ev is not None:
             f1 = min(f1, next_ev)
-        frames = [f for f in range(f0, f1 + 1) if f < len(points) and points[f]]
+        frames = [f for f in range(f0, f1 + 1) if 0 <= f < len(points) and points[f]]
         if len(frames) < MIN_FIT_FRAMES:
             continue
         px = np.array([points[f] for f in frames])
@@ -134,20 +153,9 @@ def compute_shots(clip_id: str) -> int:
         )
 
     with session() as s:
-        # Fields later stages own, carried across the rebuild for hits that
-        # survive it. compute_shots runs on every single event edit, so
-        # without this one review click strips the clip of its stroke
-        # labels, serve flags and 3D speeds — and the review queue's own
-        # serve rules go quiet because is_serve is gone.
-        keep = {
-            old.hit_frame: {f: getattr(old, f) for f in CARRIED_FIELDS}
-            for old in s.exec(select(Shot).where(Shot.clip_id == clip_id))
-        }
         for old in s.exec(select(Shot).where(Shot.clip_id == clip_id)):
             s.delete(old)
         for shot in shots:
-            for field, value in keep.get(shot.hit_frame, {}).items():
-                setattr(shot, field, value)
             s.add(shot)
         s.commit()
     return len(shots)

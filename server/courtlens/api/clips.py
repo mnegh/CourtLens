@@ -8,8 +8,9 @@ from fastapi.responses import FileResponse
 from sqlmodel import select
 
 from courtlens.config import clip_dir
-from courtlens.db import session
-from courtlens.db.models import Clip, Job, Rally
+from courtlens.db import session, write_session
+from courtlens.db.models import Calibration, Clip, Event, Job, Rally, Shot
+from courtlens.api.lifecycle import require_idle, invalidate_analysis
 
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
@@ -63,20 +64,11 @@ def get_video(clip_id: str) -> FileResponse:
 @router.post("/{clip_id}/analyze", status_code=202)
 def analyze_clip(clip_id: str) -> Job:
     """Kick off the analysis chain: detect_ball -> build_track -> render_trail."""
-    with session() as s:
-        clip = s.get(Clip, clip_id)
-        if clip is None:
-            raise HTTPException(404, "clip not found")
+    with write_session() as s:
+        clip = require_idle(s, clip_id)
         if clip.status != "ready":
             raise HTTPException(409, f"clip is {clip.status}, not ready")
-        active = s.exec(
-            select(Job).where(
-                Job.clip_id == clip_id,
-                Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
-            )
-        ).first()
-        if active:
-            raise HTTPException(409, f"job {active.stage} already {active.status}")
+        invalidate_analysis(s, clip)
         job = Job(clip_id=clip_id, stage="detect_ball")
         s.add(job)
         s.commit()
@@ -155,20 +147,10 @@ HIGHLIGHT_FILE_RE = re.compile(r"^(rally_\d+|montage)\.mp4$")
 @router.post("/{clip_id}/highlights", status_code=202)
 def build_highlights(clip_id: str) -> Job:
     """Enqueue per-rally highlight cuts + montage (export_highlights)."""
-    with session() as s:
-        clip = s.get(Clip, clip_id)
-        if clip is None:
-            raise HTTPException(404, "clip not found")
-        if not s.exec(select(Rally).where(Rally.clip_id == clip_id)).first():
-            raise HTTPException(409, "no rallies yet — run analysis first")
-        active = s.exec(
-            select(Job).where(
-                Job.clip_id == clip_id,
-                Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
-            )
-        ).first()
-        if active:
-            raise HTTPException(409, f"job {active.stage} already {active.status}")
+    with write_session() as s:
+        clip = require_idle(s, clip_id)
+        if clip.analytics_stale or not s.exec(select(Rally).where(Rally.clip_id == clip_id)).first():
+            raise HTTPException(409, "no current rallies — run analysis first")
         job = Job(clip_id=clip_id, stage="export_highlights")
         s.add(job)
         s.commit()
@@ -199,23 +181,19 @@ def get_highlight(clip_id: str, name: str) -> FileResponse:
 def cancel_jobs(clip_id: str) -> dict:
     """Cancel the clip's pending and running jobs. Pending jobs die
     immediately; a running job aborts at its next progress checkpoint."""
-    with session() as s:
-        jobs = list(
-            s.exec(
-                select(Job).where(
-                    Job.clip_id == clip_id,
-                    Job.status.in_(("pending", "running")),  # type: ignore[attr-defined]
-                )
-            )
-        )
-        was_running = any(j.status == "running" for j in jobs)
-        for job in jobs:
-            job.status = "cancelled"
-            s.add(job)
+    with write_session() as s:
         clip = s.get(Clip, clip_id)
-        if clip is not None and not was_running:
-            # nothing running: the worker won't touch the clip, restore it now
-            clip.status = "ready"
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        jobs = list(s.exec(select(Job).where(
+            Job.clip_id == clip_id,
+            Job.status.in_(("pending", "running", "cancelling")),
+        )))
+        for job in jobs:
+            job.status = "cancelled" if job.status == "pending" else "cancelling"
+            s.add(job)
+        if jobs and all(j.status == "cancelled" for j in jobs):
+            clip.status = "error" if any(j.stage == "ingest" for j in jobs) else "ready"
             s.add(clip)
         s.commit()
         return {"cancelled": len(jobs)}
@@ -233,12 +211,18 @@ def clip_jobs(clip_id: str) -> list[Job]:
 
 @router.delete("/{clip_id}", status_code=204)
 def delete_clip(clip_id: str) -> None:
-    with session() as s:
+    with write_session() as s:
         clip = s.get(Clip, clip_id)
         if clip is None:
             raise HTTPException(404, "clip not found")
-        for job in s.exec(select(Job).where(Job.clip_id == clip_id)):
-            s.delete(job)
+        running = s.exec(select(Job).where(
+            Job.clip_id == clip_id, Job.status.in_(("running", "cancelling")),
+        )).first()
+        if running:
+            raise HTTPException(409, "cancel the running job and wait for it to stop before deleting")
+        for model in (Calibration, Event, Shot, Rally, Job):
+            for row in s.exec(select(model).where(model.clip_id == clip_id)):
+                s.delete(row)
         s.delete(clip)
         s.commit()
     shutil.rmtree(clip_dir(clip_id), ignore_errors=True)

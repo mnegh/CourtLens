@@ -24,6 +24,21 @@ def render_video(
     draw: DrawFn,
     on_progress: Callable[[float], None],
 ) -> None:
+    """Publish only a complete render; cancellation cannot expose a partial MP4."""
+    temporary = dst.with_name(f"{dst.stem}.partial{dst.suffix}")
+    try:
+        _render_video(src, temporary, draw, on_progress)
+        temporary.replace(dst)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _render_video(
+    src: Path,
+    dst: Path,
+    draw: DrawFn,
+    on_progress: Callable[[float], None],
+) -> None:
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
         raise RuntimeError(f"cannot open {src}")
