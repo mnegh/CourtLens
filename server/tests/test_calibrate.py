@@ -161,3 +161,48 @@ def test_valid_reviewed_lens_fit_is_unchanged_by_coverage_guard():
         before=calibrate(get_spec('padel'),fixture['points'],(W,H))
     after=calibrate(get_spec('padel'),fixture['points'],(W,H))
     assert after==before
+
+
+def test_far_end_camera_flip_is_a_rotation_not_a_reflection():
+    """A camera behind the FAR baseline triggers the near/far relabel. The
+    relabel must be the court's 180-degree rotation (x->W-x, y->L-y): a pure
+    y-mirror is a reflection, whose best fit puts the court behind the camera
+    while still reprojecting well."""
+    spec = get_spec("padel")
+    k = np.array([[1600.0, 0, W / 2], [0, 1600.0, H / 2], [0, 0, 1]])
+    cam_pos = np.array([5.0, 24.0, 5.0])  # 4 m behind the far glass
+    look_at = np.array([5.0, 10.0, 0.0])
+    fwd = (look_at - cam_pos) / np.linalg.norm(look_at - cam_pos)
+    right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    r = np.stack([right, np.cross(fwd, right), fwd])
+    rvec, _ = cv2.Rodrigues(r)
+    tvec = (-r @ cam_pos).reshape(3, 1)
+    ids = [kid for kid in spec.keypoints if kid != "post_top_l"]
+    uv = project([spec.keypoints[i].xyz for i in ids], k, rvec, tvec)
+    res = calibrate(spec, {i: tuple(p) for i, p in zip(ids, uv)}, (W, H))
+    assert res.flipped is True
+    assert res.pose_reproj_error_px < 1.0
+    # camera is now on the near side, centred, at its true height
+    assert res.camera_position[1] < 0
+    assert abs(res.camera_position[0] - 5.0) < 0.2
+    assert abs(res.camera_position[2] - 5.0) < 0.2
+    # every keypoint is in front of the solved camera
+    rr, _ = cv2.Rodrigues(np.array(res.rvec))
+    pts = np.array([kp.xyz for kp in spec.keypoints.values()])
+    depth = (rr @ pts.T + np.array(res.tvec).reshape(3, 1))[2]
+    assert (depth > 0).all()
+
+
+def test_low_phone_camera_is_sane():
+    from courtlens.court.calibrate import CalibrationResult, pose_is_sane
+    spec = get_spec("padel")
+
+    def at(pos):
+        return CalibrationResult(h_court_from_image=[], h_image_from_court=[], camera_matrix=None,
+                                 dist_coeffs=None, rvec=None, tvec=None, camera_position=list(pos),
+                                 pose_reproj_error_px=1.0, point_errors_px={}, dropped_points=[],
+                                 overlay_lines=[])
+    assert pose_is_sane(at((4.9, 0.5, 1.39)), spec)  # phone on a short tripod at the glass
+    assert not pose_is_sane(at((4.9, 0.5, 0.6)), spec)  # below net height: implausible
+    assert not pose_is_sane(at((5.0, 10.0, 3.5)), spec)  # side camera at the net line

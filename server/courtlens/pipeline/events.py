@@ -542,7 +542,8 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         experimental_service_boundary_hits: bool = False,
         experimental_service_boundary_speeds: bool = False,
         experimental_service_apexes: bool = False,
-        experimental_receiver_returns: bool = False) -> dict:
+        experimental_receiver_returns: bool = False,
+        experimental_player_context_filter: bool = False) -> dict:
     cdir = clip_dir(clip_id)
     track = json.loads((cdir / "track.json").read_text())
     on_progress(0.1)
@@ -928,6 +929,15 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
             json.loads(raw_file.read_text()).get('candidates'), pframes, stride,
             spec, boundary_hit_changes, protected)
 
+    # Learned player-context veto of balls held, handled or mistaken near a
+    # player (offline-validated on unseen venues; see the unseen-venue benchmark notes).
+    context_filtered = []
+    if experimental_player_context_filter and sport == 'padel' and players_file.exists():
+        from courtlens.pipeline.player_context_filter import filter_events, load_filter
+        context_model = load_filter()
+        if context_model is not None:
+            events, context_filtered = filter_events(events, track, pframes, stride, context_model)
+
     with session() as s:
         reviewed = [
             ev.frame for ev in s.exec(
@@ -984,6 +994,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         **({'floor_apexes': floor_apex_changes} if experimental_floor_apexes else {}),
         **({'service_apexes': service_apex_changes} if experimental_service_apexes else {}),
         **({'receiver_returns': receiver_return_changes} if experimental_receiver_returns else {}),
+        **({'player_context_filter': context_filtered} if experimental_player_context_filter else {}),
         **({'boundary_hits': boundary_hit_changes}
            if experimental_boundary_hits or experimental_service_boundary_hits else {}),
         "service_launches": [c for c in service_context if c["frame"] in kept_frames],

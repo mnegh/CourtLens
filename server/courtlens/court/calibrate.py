@@ -139,16 +139,20 @@ def radial_model_covers_image(k_mat, dist, image_size: tuple[int, int]) -> bool:
 
 
 def mirror_labels(spec: CourtSpec, image_points: dict) -> dict:
-    """Swap each keypoint label with its court-length mirror (y -> L - y).
+    """Relabel each keypoint as its half-turn image (x -> W - x, y -> L - y).
 
     The court is symmetric, so near/far assignment is a pure convention — but
     scoring sides depend on it. If the solved camera lands beyond mid-court,
-    the user labeled near/far mirrored; renaming their clicks fixes it."""
+    the user labeled near/far from the other end; renaming their clicks fixes
+    it. The relabel must be the court's 180-degree rotation: swapping near/far
+    alone (y -> L - y) is a reflection, and the best pose for a reflected
+    court sits with every point behind the camera while still reprojecting
+    well — so left/right swap together with near/far."""
     by_xyz = {kp.xyz: kp.id for kp in spec.keypoints.values()}
     out = {}
     for kid, uv in image_points.items():
         x, y, z = spec.keypoints[kid].xyz
-        mirrored = by_xyz.get((x, round(spec.length - y, 6), z), kid)
+        mirrored = by_xyz.get((round(spec.width - x, 6), round(spec.length - y, 6), z), kid)
         out[mirrored] = uv
     return out
 
@@ -301,7 +305,9 @@ def pose_is_sane(result: "CalibrationResult", spec: CourtSpec) -> bool:
         return False
     x, y, z = cam
     behind = y < 2.0 or y > spec.length - 2.0
-    return behind and 1.5 < z < 25.0 and -30.0 < x < spec.width + 30.0 and abs(y) < 80.0
+    # Amateur phones on short tripods sit ~1.2-1.5 m up (verified on two
+    # 2026-10 venues at 1.39 m and 1.53 m), so the floor is 1.0 m, not 1.5 m.
+    return behind and 1.0 < z < 25.0 and -30.0 < x < spec.width + 30.0 and abs(y) < 80.0
 
 
 def image_to_court(
