@@ -32,6 +32,9 @@ from courtlens.db import session
 from courtlens.db.models import Calibration, Event
 from courtlens.pipeline.speed import compute_shots
 
+# frames at REF_FPS, scaled by fscale like the windows below
+WALL_DEDUPE_FRAMES = 3  # wall-vs-wall and wall-vs-learned readings of one kink
+KINK_DEDUPE_FRAMES = 2  # events refined onto (nearly) the same vertex
 REVIEW_TOL = 4  # frames: a human-reviewed moment owns this neighbourhood
 V_SMOOTH = 2  # frames each side for velocity averaging
 REFINE_WINDOW = 6  # frames each side searched for the true trajectory vertex
@@ -606,6 +609,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         learned = [ev for ev in learned if ev["type"] != "wall_bounce"]
         # wall pool: kinematic guesses (fixed conf 0.7) + vetoed learned
         # walls, deduped within +-3 frames keeping the higher confidence
+        wall_win = WALL_DEDUPE_FRAMES * _fscale(track["fps"])
         walls = sorted(
             [ev for ev in kinematic if ev["type"] == "wall_bounce"] + l_walls,
             key=lambda ev: (ev["frame"], -ev["confidence"]),
@@ -613,7 +617,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         deduped_walls: list[dict] = []
         for w in walls:
             near = next(
-                (d for d in deduped_walls if abs(d["frame"] - w["frame"]) <= 3),
+                (d for d in deduped_walls if abs(d["frame"] - w["frame"]) <= wall_win),
                 None,
             )
             if near is None:
@@ -634,7 +638,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         kept_walls = [
             w for w in deduped_walls
             if not any(
-                abs(ev["frame"] - w["frame"]) <= 3
+                abs(ev["frame"] - w["frame"]) <= wall_win
                 and ev["confidence"] > w["confidence"]
                 for ev in learned
             )
@@ -642,7 +646,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         merged: list[dict] = list(kept_walls)
         for ev in learned:
             near_wall = any(
-                abs(ev["frame"] - w["frame"]) <= 3 for w in kept_walls
+                abs(ev["frame"] - w["frame"]) <= wall_win for w in kept_walls
             )
             if not near_wall:
                 merged.append(ev)
@@ -712,7 +716,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         # events refined onto (nearly) the same vertex are one physical kink
         deduped: list[dict] = []
         for ev in events:
-            if deduped and ev["frame"] - deduped[-1]["frame"] <= 2:
+            if deduped and ev["frame"] - deduped[-1]["frame"] <= KINK_DEDUPE_FRAMES * fscale:
                 prev = deduped[-1]
                 if (ev["confidence"], ev["type"] == "hit") > (
                     prev["confidence"], prev["type"] == "hit"

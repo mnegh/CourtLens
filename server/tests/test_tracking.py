@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from courtlens.pipeline.tracking import STATIC_RUN_FRAMES, build_track
+from courtlens.pipeline.tracking import STATIC_RUN_FRAMES, _cut_static_runs, build_track
 
 FPS = 60.0
 W = 1920
@@ -125,6 +125,20 @@ def test_static_capture_cut_from_output():
     points, segments, accepted, _raw = build_track(cands, W, FPS)
     assert sum(1 for f in range(50, 90) if accepted[f]) < STATIC_RUN_FRAMES
     assert all(s_end <= 55 for _s, s_end in segments)
+
+
+@pytest.mark.parametrize("width", [1280, 1920, 3840])
+def test_static_cut_is_resolution_independent(width):
+    """The same scene at another resolution must cut the same static stretch:
+    a resting blob jitters by a fixed fraction of the frame (2 px at 1920
+    width here), which a raw-pixel threshold misses at 4K."""
+    k = width / 1920.0
+    points = [np.array([100.0 + 20 * i, 300.0]) * k for i in range(20)]
+    points += [np.array([500.0 + 2.0 * (i % 2), 300.0]) * k for i in range(12)]
+    segments = _cut_static_runs(points, [[0, 31]], 1, k)
+    assert segments == [[0, 19]]
+    assert all(p is None for p in points[20:])
+
 
 
 def corner_path(n=60, hit=30, x0=300.0, y0=800.0, v_in=(20.0, -10.0),
@@ -251,3 +265,11 @@ def test_slow_drift_is_not_accumulated_into_a_stationary_candidate():
     from courtlens.pipeline.tracking import suppress_persistent_candidates
     candidates = [[[100+f, 200., .9]] for f in range(40)]
     assert suppress_persistent_candidates(candidates, 1920, 25) == (candidates, 0)
+
+
+def test_min_segment_is_a_duration_not_a_frame_count():
+    """A 5-frame blip is 167 ms at 30 fps (kept) but 83 ms at 60 fps (noise)."""
+    blip = [[[100.0 + 10 * i, 200.0, 0.9]] for i in range(5)]
+    cands = [[] for _ in range(20)] + blip + [[] for _ in range(20)]
+    assert build_track(cands, W, 30.0)[1] == [[20, 24]]
+    assert build_track(cands, W, 60.0)[1] == []

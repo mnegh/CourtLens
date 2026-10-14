@@ -40,7 +40,7 @@ MAX_GAP = 5  # frames at REF_FPS: longer gaps end a segment
 # smaller per-frame motion just makes them relatively looser, which is
 # functional (see docs/FPS_SCALING_AUDIT.md item 4).
 REF_FPS = 30.0
-MIN_SEGMENT = 4  # segments shorter than this are dropped as noise
+MIN_SEGMENT = 4  # frames at REF_FPS: segments shorter than this are dropped as noise
 NEW_SEG_CONSISTENT = 3  # consecutive mutually-consistent rejects start a new segment
 
 SCORE_STANDALONE = 0.5  # candidates at/above this can seed or extend a track
@@ -48,7 +48,11 @@ LOW_GATE_FRAC = 0.45  # faint candidates must land this tight on the prediction
 MIN_TRACK_FOR_LOW = 2  # accepted points needed before faint recovery kicks in
 
 STATIC_RUN_FRAMES = 8  # consecutive near-motionless detections = distractor
-STATIC_RUN_PX = 2.5  # per-frame displacement below this counts as motionless
+# Per-frame displacement below this counts as motionless. At 1920-width scale
+# like the association gates: detector localisation jitter is a fixed fraction
+# of the frame (the heatmap is 512 px wide whatever the source), so a raw-pixel
+# threshold is a third as strict at 4K as at 720p.
+STATIC_RUN_PX = 2.5
 
 # Vertex-aware gap inpainting (occlusion gaps at racket contacts): linear
 # fill cuts the trajectory corner when the ball turns inside the gap, which
@@ -69,7 +73,7 @@ VERTEX_MAX_RESID = 8.0  # px RMS: side fit worse than this isn't a line
 VERTEX_MAX_MISS = 15.0  # px: lines that don't nearly meet -> not one vertex
 
 
-def suppress_static_runs(detections: list, fscale: int = 1) -> tuple[list, list]:
+def suppress_static_runs(detections: list, fscale: int = 1, scale: float = 1.0) -> tuple[list, list]:
     """Drop runs of >=STATIC_RUN_FRAMES near-motionless detections.
 
     The fine-tuned detector falls back to spare balls lying near the net
@@ -85,7 +89,7 @@ def suppress_static_runs(detections: list, fscale: int = 1) -> tuple[list, list]
     """
     out = list(detections)
     dropped: list[list[float]] = []
-    static_px = STATIC_RUN_PX / fscale
+    static_px = STATIC_RUN_PX * scale / fscale
     run_frames = STATIC_RUN_FRAMES * fscale
     i = 0
     n = len(out)
@@ -268,7 +272,7 @@ def _associate(cands: list, width: int, fscale: int = 1, association_audit=None)
 
     def close_segment(end_f: int) -> None:
         nonlocal seg_start
-        if seg_start is not None and end_f - seg_start + 1 >= MIN_SEGMENT:
+        if seg_start is not None and end_f - seg_start + 1 >= MIN_SEGMENT * fscale:
             segments.append([seg_start, end_f])
         elif seg_start is not None:
             for f in range(seg_start, end_f + 1):
@@ -358,7 +362,7 @@ def _associate(cands: list, width: int, fscale: int = 1, association_audit=None)
         # The switch is a segment boundary, never a flight between the balls.
         if (best is not None and high is not None and cs[0][2] >= .8
                 and best[2] < .65 and np.linalg.norm(high - best[1]) > 2 * base_gate
-                and np.linalg.norm(vel) < 2 * STATIC_RUN_PX / fscale):
+                and np.linalg.norm(vel) < 2 * STATIC_RUN_PX * scale / fscale):
             if (challenger and f == challenger[-1][0] + 1
                     and np.linalg.norm(high - challenger[-1][1]) <= 2 * base_gate):
                 challenger.append((f, high))
@@ -412,7 +416,7 @@ def _associate(cands: list, width: int, fscale: int = 1, association_audit=None)
     return out, segments
 
 
-def _cut_static_runs(points: list, segments: list, fscale: int = 1) -> list:
+def _cut_static_runs(points: list, segments: list, fscale: int = 1, scale: float = 1.0) -> list:
     """None-out near-motionless runs in the associated track and re-split
     segments around the holes.
 
@@ -423,7 +427,7 @@ def _cut_static_runs(points: list, segments: list, fscale: int = 1) -> list:
     sits still for STATIC_RUN_FRAMES, so cut such runs out of the output too.
     """
     new_segments: list[list[int]] = []
-    static_px = STATIC_RUN_PX / fscale
+    static_px = STATIC_RUN_PX * scale / fscale
     run_frames = STATIC_RUN_FRAMES * fscale
     max_gap = MAX_GAP * fscale
     for s, e in segments:
@@ -450,7 +454,7 @@ def _cut_static_runs(points: list, segments: list, fscale: int = 1) -> list:
                 prev = f
                 continue
             if span_start is not None:
-                if prev - span_start + 1 >= MIN_SEGMENT:
+                if prev - span_start + 1 >= MIN_SEGMENT * fscale:
                     new_segments.append([span_start, prev])
                 else:
                     for g in range(span_start, prev + 1):
@@ -816,7 +820,7 @@ def build_track(
     segments = _recover_before_segments(points, segments, cands, width, fscale, cuts[1:-1])
     segments = _join_occluded_launches(points, segments, cands, width, fscale,
                                       cuts[1:-1], association_audit)
-    segments = _cut_static_runs(points, segments, fscale)
+    segments = _cut_static_runs(points, segments, fscale, width / 1920.0)
     accepted = [p is not None for p in points]
     _interpolate(points, segments, width, fscale)
     raw = [None if p is None else np.array(p, copy=True) for p in points]
@@ -939,7 +943,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
         if mask is not None:
             cands, _ = apply_play_mask(cands, mask)
         cands, _ = suppress_static_runs(
-            cands, max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS)))
+            cands, max(1, round(float(raw["fps"] or REF_FPS) / REF_FPS)), raw["width"] / 1920.0)
     on_progress(0.1)
     break_frames = list(raw.get('break_frames', []))
     cut_audit = []
