@@ -23,6 +23,7 @@ from courtlens.db.models import Event, Rally
 
 QUIET_GAP_S = 2.0  # no ball & no events for this long ends a rally
 MIN_RALLY_EVENTS = 1
+RALLY_WALL_ACTIVITY = True  # unused wall kinks (events.WALL_SOURCES) count as rally activity
 SERVE_MARGIN_M = 1.0  # slack behind the serve line (position noise, foot room)
 
 
@@ -342,6 +343,10 @@ def run(clip_id: str, on_progress: Callable[[float], None], *,
     activity = rally_activity_frames(evs, track, context.get('launch_apexes', []))
     from courtlens.pipeline.floor_apex import floor_activity_frames
     activity += floor_activity_frames(evs, track, context.get('floor_apexes', []))
+    if RALLY_WALL_ACTIVITY:
+        # Kinematic wall readings no longer emitted as events still show the
+        # ball reversing in flight: they may extend a rally, never start one.
+        activity += [f for f in context.get('unused_wall_kinks', []) if 0 <= f < len(track['points'])]
     bridge_audit = []
     if experimental_observed_rally_bridges:
         from courtlens.pipeline.observed_rally_activity import observed_gap_bridges

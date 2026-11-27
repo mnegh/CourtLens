@@ -49,6 +49,16 @@ WALL_MARGIN_M = 0.9  # court-coord distance from a wall to call it a wall bounce
 SPEED_JUMP_RATIO = 1.6  # |v| jump that suggests a hit even without reversal
 MERGE_WINDOW = 4  # frames: candidates closer than this are merged
 AUDIO_WINDOW = 3  # frames: audio onset within this of a hit boosts confidence
+# Which wall-bounce readings may enter the event list (padel): "kinematic"
+# (ray meets a wall plane + orientation-matched reversal, fixed conf 0.7) and
+# "learned" (4-class classifier, ray-vetoed). A kink that loses its wall
+# reading falls back to the learned hit/floor reading, if any.
+# Default: none. On the unseen-venue benchmark
+# (2026-11-27) 1 of 494 train wall readings matched a labelled wall; dropping
+# them took test precision 0.103 -> 0.181 (F1 +0.10, CI 0.06-0.14). The
+# learned class never fires. Unused kinks still extend rallies
+# (rallies.RALLY_WALL_ACTIVITY).
+WALL_SOURCES: tuple = ()
 # Between-point ball handling (bouncing the ball on the racket, walking it
 # back) is real racket contact and classifies as hits — but it chains
 # adjacent rallies together and inflates shots. In play the same player
@@ -585,6 +595,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
     model_path = model_path_for(sport)
     suppressed_peaks = []
     racket_wall_changes = []
+    unused_wall_kinks = []  # wall readings excluded by WALL_SOURCES (rally activity only)
     classifier = None
     if EventClassifier.available(model_path):
         classifier = EventClassifier(model_path)
@@ -607,11 +618,15 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
             )
         ]
         learned = [ev for ev in learned if ev["type"] != "wall_bounce"]
+        unused_wall_kinks = sorted(
+            ([ev["frame"] for ev in kinematic if ev["type"] == "wall_bounce"] if "kinematic" not in WALL_SOURCES else [])
+            + ([ev["frame"] for ev in l_walls] if "learned" not in WALL_SOURCES else []))
         # wall pool: kinematic guesses (fixed conf 0.7) + vetoed learned
         # walls, deduped within +-3 frames keeping the higher confidence
         wall_win = WALL_DEDUPE_FRAMES * _fscale(track["fps"])
         walls = sorted(
-            [ev for ev in kinematic if ev["type"] == "wall_bounce"] + l_walls,
+            ([ev for ev in kinematic if ev["type"] == "wall_bounce"] if "kinematic" in WALL_SOURCES else [])
+            + (l_walls if "learned" in WALL_SOURCES else []),
             key=lambda ev: (ev["frame"], -ev["confidence"]),
         )
         deduped_walls: list[dict] = []
@@ -1002,6 +1017,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         **({'boundary_hits': boundary_hit_changes}
            if experimental_boundary_hits or experimental_service_boundary_hits else {}),
         "service_launches": [c for c in service_context if c["frame"] in kept_frames],
+        "unused_wall_kinks": unused_wall_kinks,
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
         "retyped_contacts": retyped,
         "floor_retyped_contacts": floor_retyped,
