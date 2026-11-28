@@ -957,6 +957,13 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         if context_model is not None:
             events, context_filtered = filter_events(events, track, pframes, stride, context_model)
 
+    # Hit proposals from player swings (stored poses; off unless enabled).
+    swing_hits = []
+    from courtlens.pipeline import swing_hits as swing_hits_mod
+    if swing_hits_mod.ENABLED and sport == "padel" and players_file.exists():
+        swing_hits = swing_hits_mod.propose(events, track, json.loads(players_file.read_text()), mapper)
+        events = sorted(events + swing_hits, key=lambda ev: ev["frame"])
+
     # Live-play gate (detect_play_state; padel on GPU): auto events in predicted
     # dead play are dropped. Unseen-venue test: P 0.181 -> 0.338, R 0.588 -> 0.515
     # (the unseen-venue benchmark notes 2026-11-28). No play_state.json -> no-op.
@@ -1025,6 +1032,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         "service_launches": [c for c in service_context if c["frame"] in kept_frames],
         "unused_wall_kinks": unused_wall_kinks,
         "dead_play_events": dead_play_events,
+        "swing_hits": [ev["frame"] for ev in swing_hits],
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
         "retyped_contacts": retyped,
         "floor_retyped_contacts": floor_retyped,
