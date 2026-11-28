@@ -11,6 +11,7 @@ const ALLOWED_EXTENSIONS = [".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"];
 const STAGES: [string, string][] = [
   ["detect_ball", "Ball detection"],
   ["detect_players", "Players"],
+  ["detect_play_state", "Play state"],
   ["build_track", "Tracking"],
   ["detect_events", "Events"],
   ["infer_spin", "Spin"],

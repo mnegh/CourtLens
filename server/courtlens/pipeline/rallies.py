@@ -203,7 +203,7 @@ def serve_box_call(
 def segment(
     points: list, events: list[dict], fps: float, net_y: float = 10.0,
     break_frames=(), serve_frames=(), feed_frames=(),
-    terminal_frames=(), event_gap_bridges=(), activity_frames=(),
+    terminal_frames=(), event_gap_bridges=(), activity_frames=(), dead_runs=(),
 ) -> list[dict]:
     """events: [{frame, type, court_y?}] sorted. Returns rally dicts.
 
@@ -213,6 +213,9 @@ def segment(
     ball motion retained after a contact hypothesis was disproved; they cannot
     start a rally without a hit or contribute to a winner/serve decision.
     Net touches alone do not imply a rally ending.
+    dead_runs: [a, b] frame runs of predicted dead play (live_play stage); a
+    gap between consecutive events that crosses one ends the rally, and rally
+    bounds never extend into one.
     """
     events = [ev for ev in events if ev["frame"] not in feed_frames or ev.get("source", "auto") != "auto"]
     if not events:
@@ -224,7 +227,8 @@ def segment(
     gap_frames = int(QUIET_GAP_S * fps)
     terminals = set(terminal_frames) & {e['frame'] for e in events if e['type']=='net_contact'}
     bridges = set(map(tuple,event_gap_bridges))
-    boundaries = sorted(set(break_frames) | set(serve_frames) | {f+1 for f in terminals})
+    boundaries = sorted(set(break_frames) | set(serve_frames) | {f+1 for f in terminals}
+                        | {a for a, _ in dead_runs} | {b + 1 for _, b in dead_runs})
 
     def close(group, start_from_cut=False, start_after_terminal=False):
         rd = _close(group, points, fps, net_y)
@@ -250,7 +254,8 @@ def segment(
         cut = any(cur[-1]['frame'] < f <= ev['frame'] for f in break_frames)
         serve = ev['frame'] in serve_frames
         terminal = cur[-1]['frame'] in terminals
-        if quiet or cut or serve or terminal:
+        dead = any(a < ev['frame'] and b > cur[-1]['frame'] for a, b in dead_runs)
+        if quiet or cut or serve or terminal or dead:
             rallies.append(close(cur, start_from_cut, start_after_terminal))
             start_from_cut = cut and not quiet and not serve
             start_after_terminal = terminal and not quiet and not serve
@@ -339,6 +344,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *,
     context = json.loads(context_file.read_text()) if context_file.exists() else {}
     live_hits = {ev["frame"] for ev in evs if ev["type"] == "hit"}
     launches = [c for c in context.get("service_launches", []) if c["frame"] in live_hits]
+    from courtlens.pipeline.live_play import dead_runs
     from courtlens.pipeline.launch_apex import rally_activity_frames
     activity = rally_activity_frames(evs, track, context.get('launch_apexes', []))
     from courtlens.pipeline.floor_apex import floor_activity_frames
@@ -374,7 +380,8 @@ def run(clip_id: str, on_progress: Callable[[float], None], *,
                   track.get("break_frames", []), [c["frame"] for c in launches],
                   [c["feed_bounce_frame"] for c in launches if c.get('feed_bounce_frame') is not None],
                   activity_frames=activity,
-                  event_gap_bridges=[(r['before'], r['after']) for r in bridge_audit])
+                  event_gap_bridges=[(r['before'], r['after']) for r in bridge_audit],
+                  dead_runs=dead_runs(cdir, len(track["points"])))
 
     with session() as s:
         old = list(s.exec(select(Rally).where(Rally.clip_id == clip_id)))

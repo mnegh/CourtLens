@@ -1,0 +1,81 @@
+"""Live-play gate: event gating, dead-run rally splits, stage skip rules, classifier maths."""
+import json
+
+import numpy as np
+import pytest
+
+from courtlens.models_ml import live_play as lp
+from courtlens.pipeline import live_play
+from courtlens.pipeline.rallies import segment
+
+
+def write_state(cdir, frames, p, thr=0.5):
+    (cdir / "play_state.json").write_text(json.dumps(dict(frames=frames, p_live=p, threshold=thr)))
+
+
+def test_gate_is_a_noop_without_play_state(tmp_path):
+    evs = [dict(frame=5, type="hit")]
+    assert live_play.gate_events(evs, tmp_path) == (evs, [])
+    assert live_play.dead_runs(tmp_path, 100) == []
+
+
+def test_gate_drops_events_in_dead_play(tmp_path):
+    write_state(tmp_path, [0, 50, 100, 150], [0.9, 0.9, 0.1, 0.1])
+    evs = [dict(frame=10, type="hit"), dict(frame=140, type="hit"), dict(frame=70, type="floor_bounce")]
+    kept, removed = live_play.gate_events(evs, tmp_path)
+    assert [e["frame"] for e in kept] == [10, 70]  # 70 interpolates to 0.58
+    assert [e["frame"] for e in removed] == [140]
+
+
+def test_dead_runs_are_maximal_and_interpolated(tmp_path):
+    write_state(tmp_path, [0, 10, 20, 30], [0.9, 0.1, 0.1, 0.9])
+    assert live_play.dead_runs(tmp_path, 31) == [(6, 24)]
+    write_state(tmp_path, [0, 10], [0.1, 0.1])
+    assert live_play.dead_runs(tmp_path, 15) == [(0, 14)]
+
+
+def test_dead_run_between_events_splits_the_rally_and_bounds_it():
+    points = [[100.0 + i, 200.0] for i in range(200)]
+    hits = [dict(frame=10, type="hit"), dict(frame=30, type="hit"),
+            dict(frame=70, type="hit"), dict(frame=90, type="hit")]
+    assert len(segment(points, hits, 30.0)) == 1
+    rallies = segment(points, hits, 30.0, dead_runs=[(40, 60)])
+    assert [(r["start_frame"] <= 10, r["end_frame"]) for r in rallies][0] == (True, 39)
+    assert len(rallies) == 2 and rallies[1]["start_frame"] == 61
+
+
+def test_temporal_features_match_the_training_pooling():
+    x = np.arange(20, dtype=np.float32).reshape(10, 2)
+    f = lp.temporal_features(x, 2.0)  # +-1 s = 2 samples, +-3 s = 6
+    assert f.shape == (10, 6)
+    assert np.allclose(f[5, 2:4], x[3:8].mean(0))
+    assert np.allclose(f[0, 4:6], x[0:7].mean(0))
+
+
+def test_classifier_reproduces_logistic_on_pca(tmp_path):
+    rng = np.random.default_rng(0)
+    d, k = 6, 2
+    w = dict(n_models=1, threshold=0.5, m0_scale_mean=rng.normal(size=d), m0_scale_scale=rng.uniform(1, 2, d),
+             m0_pca_mean=rng.normal(size=d), m0_pca_components=rng.normal(size=(k, d)),
+             m0_coef=rng.normal(size=(1, k)), m0_intercept=np.array([0.3]))
+    np.savez(tmp_path / "w.npz", **w)
+    X = rng.normal(size=(4, d))
+    z = ((X - w["m0_scale_mean"]) / w["m0_scale_scale"] - w["m0_pca_mean"]) @ w["m0_pca_components"].T
+    ref = 1 / (1 + np.exp(-(z @ w["m0_coef"].ravel() + 0.3)))
+    assert np.allclose(lp.Classifier(tmp_path / "w.npz").predict(X), ref)
+
+
+@pytest.mark.parametrize("case", ["disabled", "not padel", "no weights", "no CUDA"])
+def test_stage_skips_and_clears_stale_output(tmp_path, monkeypatch, case):
+    from courtlens import config
+    monkeypatch.setattr(config, "CLIPS_DIR", tmp_path)
+    cdir = config.clip_dir("c")
+    cdir.mkdir(parents=True)
+    write_state(cdir, [0], [0.0])
+    monkeypatch.setattr(live_play, "ENABLED", case != "disabled")
+    monkeypatch.setattr(live_play, "_sport", lambda _: "tennis" if case == "not padel" else "padel")
+    monkeypatch.setattr(lp.Classifier, "available", staticmethod(lambda *a: case != "no weights"))
+    import torch
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: case != "no CUDA")
+    assert live_play.run("c", lambda _: None) == {"skipped": case}
+    assert not (cdir / "play_state.json").exists()

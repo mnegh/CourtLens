@@ -17,7 +17,7 @@ from courtlens.db import init_db, session, write_session
 from courtlens.db.models import Clip, Job
 from courtlens.pipeline import events as events_stage
 from courtlens.pipeline import (
-    highlights, ingest, players, rallies, render_fx, render_trail, spin,
+    highlights, ingest, live_play, players, rallies, render_fx, render_trail, spin,
     strokes, tracking,
 )
 
@@ -54,6 +54,7 @@ STAGES = {
     "reconstruct_trajectory": _reconstruct_trajectory,
     "detect_ball": _detect_ball,
     "detect_players": players.run,
+    "detect_play_state": live_play.run,
     "build_track": tracking.run,
     "detect_events": events_stage.run,
     "infer_spin": spin.run,
@@ -68,7 +69,8 @@ STAGES = {
 CHAIN = {
     "refresh_shots": "infer_spin",
     "detect_ball": "detect_players",
-    "detect_players": "build_track",
+    "detect_players": "detect_play_state",
+    "detect_play_state": "build_track",
     "build_track": "detect_events",
     "detect_events": "infer_spin",
     "infer_spin": "classify_strokes",

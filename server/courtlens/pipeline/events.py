@@ -957,6 +957,12 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         if context_model is not None:
             events, context_filtered = filter_events(events, track, pframes, stride, context_model)
 
+    # Live-play gate (detect_play_state; padel on GPU): auto events in predicted
+    # dead play are dropped. Unseen-venue test: P 0.181 -> 0.338, R 0.588 -> 0.515
+    # (the unseen-venue benchmark notes 2026-11-28). No play_state.json -> no-op.
+    from courtlens.pipeline.live_play import gate_events
+    events, dead_play_events = gate_events(events, cdir)
+
     with session() as s:
         reviewed = [
             ev.frame for ev in s.exec(
@@ -1018,6 +1024,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
            if experimental_boundary_hits or experimental_service_boundary_hits else {}),
         "service_launches": [c for c in service_context if c["frame"] in kept_frames],
         "unused_wall_kinks": unused_wall_kinks,
+        "dead_play_events": dead_play_events,
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
         "retyped_contacts": retyped,
         "floor_retyped_contacts": floor_retyped,
