@@ -206,3 +206,30 @@ def test_low_phone_camera_is_sane():
     assert pose_is_sane(at((4.9, 0.5, 1.39)), spec)  # phone on a short tripod at the glass
     assert not pose_is_sane(at((4.9, 0.5, 0.6)), spec)  # below net height: implausible
     assert not pose_is_sane(at((5.0, 10.0, 3.5)), spec)  # side camera at the net line
+
+
+def test_select_inlier_points_rejects_gross_outlier():
+    from courtlens.court.calibrate import select_inlier_points
+    spec = get_spec("padel")
+    k = np.array([[1600.0, 0, W / 2], [0, 1600.0, H / 2], [0, 0, 1]])
+    cam_pos = np.array([5.0, -4.0, 4.0])
+    look_at = np.array([5.0, 10.0, 0.0])
+    fwd = (look_at - cam_pos) / np.linalg.norm(look_at - cam_pos)
+    right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    r = np.stack([right, np.cross(fwd, right), fwd])
+    rvec, _ = cv2.Rodrigues(r)
+    tvec = (-r @ cam_pos).reshape(3, 1)
+    ids = [k for k, kp in spec.keypoints.items() if kp.xyz[2] == 0.0][:8]
+    uv = project([spec.keypoints[i].xyz for i in ids], k, rvec, tvec)
+    pts = {i: tuple(p) for i, p in zip(ids, uv)}
+    # Inject a 700-px gross outlier (wrong line)
+    bad_key = ids[0]
+    pts[bad_key] = (pts[bad_key][0] + 500.0, pts[bad_key][1] - 500.0)
+    sel = select_inlier_points(spec, pts, (W, H))
+    assert sel is not None
+    inl, res = sel
+    assert bad_key not in inl
+    assert len(inl) == len(ids) - 1
+    assert res.pose_reproj_error_px < 1.0
+

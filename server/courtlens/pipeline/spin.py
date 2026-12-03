@@ -46,6 +46,14 @@ BALL_R = 0.033  # m
 # the soft z-prior only dampens; the weight budgets ~15 cm of slop
 # (+-1-frame bounce timing) at the scale of pixel noise.
 W_ANCHOR = 40.0
+# Soft launch-point horizontal prior weight (px per meter of horizontal miss
+# between back-projected ball at hit_frame and the hitter's feet_court). Allows
+# ~0.5-0.8 m of arm/racket reach while pinning monocular ray depth and launch
+# height z0 (synthetic calibrated benchmark: unanchored median speed error
+# 25.2% -> 6.6%, spin acc 0.538 -> 0.750, floor-anchored rejects 33.5% -> 25.4%).
+W_LAUNCH = 5.0
+LAUNCH_GATE_BASE_M = 1.8
+LAUNCH_GATE_SPEED_MS = 25.0
 
 
 def flight_observations(track, hit_frame, next_frame):
@@ -121,6 +129,67 @@ def _simulate(p0: np.ndarray, v0: np.ndarray, k_m: float, n: int, dt: float) -> 
     return pts
 
 
+def init_p0_from_launch(
+    uv0: np.ndarray,
+    launch_xy: tuple[float, float] | list[float],
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray | None,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+) -> np.ndarray | None:
+    """Initial 3D position along the camera ray through `uv0` closest horizontally to `launch_xy`."""
+    k = np.asarray(camera_matrix, dtype=np.float64)
+    dist = np.asarray(dist_coeffs, dtype=np.float64) if dist_coeffs is not None else None
+    r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3))
+    cam = -r.T @ np.asarray(tvec, dtype=np.float64).reshape(3)
+    uvn = np.asarray(uv0, dtype=np.float64).reshape(1, 1, 2)
+    if dist is not None:
+        uvn = cv2.undistortPoints(uvn, k, dist, P=k)
+    u, v = uvn.reshape(2)
+    d = r.T @ (np.linalg.inv(k) @ np.array([u, v, 1.0]))
+    dh = d[:2]
+    denom = float(np.dot(dh, dh))
+    if denom < 1e-9:
+        return None
+    s = float(np.dot(np.asarray(launch_xy, dtype=np.float64) - cam[:2], dh) / denom)
+    if s <= 0.5:
+        return None
+    p = cam + s * d
+    p[2] = float(np.clip(p[2], 0.2, 3.2))
+    return p
+
+
+def launch_consistent_with_ray(
+    uv0: np.ndarray,
+    launch_xy: tuple[float, float] | list[float],
+    dt_hit: float,
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray | None,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+) -> bool:
+    """Check that `launch_xy` lies plausibly near the 3D ray through `uv0` (rejects misattributed players)."""
+    k = np.asarray(camera_matrix, dtype=np.float64)
+    dist = np.asarray(dist_coeffs, dtype=np.float64) if dist_coeffs is not None else None
+    r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3))
+    cam = -r.T @ np.asarray(tvec, dtype=np.float64).reshape(3)
+    uvn = np.asarray(uv0, dtype=np.float64).reshape(1, 1, 2)
+    if dist is not None:
+        uvn = cv2.undistortPoints(uvn, k, dist, P=k)
+    u, v = uvn.reshape(2)
+    d = r.T @ (np.linalg.inv(k) @ np.array([u, v, 1.0]))
+    if abs(d[2]) < 1e-6:
+        return False
+    zs = np.linspace(0.1, 3.2, 32)
+    ss = (zs - cam[2]) / d[2]
+    ok = ss > 0.5
+    if not ok.any():
+        return False
+    pts = cam[None, :] + ss[ok, None] * d[None, :]
+    dmin = float(np.min(np.linalg.norm(pts[:, :2] - np.asarray(launch_xy, dtype=np.float64)[None, :], axis=1)))
+    return dmin <= LAUNCH_GATE_BASE_M + LAUNCH_GATE_SPEED_MS * max(0.0, float(dt_hit))
+
+
 def fit_shot(
     img_pts: np.ndarray,
     fps: float,
@@ -133,6 +202,7 @@ def fit_shot(
     frame_offsets: list | None = None,
     anchor: dict | None = None,
     time_offsets_s: list | None = None,
+    launch: dict | None = None,
 ) -> dict | None:
     """Fit 3D trajectory to Nx2 image points. Returns fit dict or None.
 
@@ -189,11 +259,15 @@ def fit_shot(
                    + fractions[:, None]*pts3[np.minimum(offs+1, n_sim-1)])
         proj, _ = cv2.projectPoints(sampled, rv, tv, k, dist)
         r = (proj.reshape(-1, 2) - img_pts).ravel()
-        # Soft prior: contact height near racket height. Depth along the view
-        # ray trades off against speed almost freely under pixel noise
-        # (monocular scale drift); this anchor pins the family down.
-        z_prior = 3.0 * (p0[2] - 1.0) / 0.7
+        # Soft prior: contact height near racket height. When a hitter-depth
+        # launch anchor is available, relax the fixed z=1m pull so high smashes
+        # (~2.5 m) and low scoops (~0.4 m) settle at their true ray height.
+        z_w = 1.5 if launch is not None else 3.0
+        z_prior = z_w * (p0[2] - 1.0) / 0.7
         r = np.append(r, z_prior)
+        if launch is not None:
+            p_hit_xy = p0[:2] - v0[:2] * float(launch.get("dt_hit", 0.0))
+            r = np.append(r, W_LAUNCH * (p_hit_xy - np.asarray(launch["xy"], dtype=np.float64)))
         if anchor is not None:
             # Anchoring at the event's time index beat a timing-free
             # "ground-touch point" variant in the harness: the measured
@@ -308,23 +382,18 @@ def classify(k_m: float, residual_px: float) -> tuple[str, float]:
     return spin, round(quality * strength, 3)
 
 
-def lifter_applies(anchor: dict | None, fit_accepted: bool) -> bool:
+def lifter_applies(anchor: dict | None, fit_accepted: bool, launch: dict | None = None) -> bool:
     """Should the learned lifter supply this shot's 3D speed?
 
-    Unanchored shots: always — the free fit rides the monocular
-    depth/speed ambiguity and the lifter roughly halves its error.
+    Unanchored shots (neither landing anchor nor hitter launch anchor): always —
+    the free fit rides the monocular depth/speed ambiguity and the lifter roughly
+    halves its error.
 
-    Anchored shots: only when the physics fit was REJECTED. An anchor is
-    worth no more than the event that produced it, and a mistyped one
-    both displaces the anchor (an airborne ball's ground projection
-    carries the full parallax error) and truncates the flight window,
-    which is exactly what pushes the residual past MAX_RESIDUAL_PX. The
-    alternative for those shots is no 3D speed at all — i.e. the
-    ground-plane number, whose error on airborne balls is an order of
-    magnitude worse than the lifter's on this subset
-    (scripts/eval_ball_speed.py).
+    Anchored shots (floor/wall landing anchor OR hitter-depth launch anchor):
+    only when the physics fit was REJECTED. An accepted anchored physics fit
+    achieves ~6-8% median error vs the lifter's ~14%.
     """
-    return anchor is None or not fit_accepted
+    return (anchor is None and launch is None) or not fit_accepted
 
 
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
@@ -383,6 +452,16 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
 
     lifter = SpeedLifter() if SpeedLifter.available() else None
 
+    pframes: dict = {}
+    pstride = 3
+    players_file = cdir / "players.json"
+    if players_file.exists():
+        pdata = json.loads(players_file.read_text())
+        pframes = {int(k): v for k, v in pdata.get("frames", {}).items()}
+        pstride = int(pdata.get("stride", 3))
+    net_y = spec.length / 2.0 if spec is not None else 10.0
+    from courtlens.pipeline.rallies import hitter_feet
+
     event_frames = sorted(ev.frame for ev in events)
     by_frame = {ev.frame: ev for ev in events}
     updated = 0
@@ -424,27 +503,43 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                     anchor = {"kind": "wall", "normal": plane[0].tolist(),
                               "origin": plane[1].tolist(), "t": t_a}
 
-        # initial guesses: apparent ground position (z~1m), homography velocity
-        ground = mapper.to_court(img[:2])
-        p0g = np.array([ground[0, 0], ground[0, 1], 1.0])
-        velocity_guess = ((ground[1]-ground[0])/(times[frames[1]]-times[frames[0]])
-                          if 'timestamps_s' in track else
-                          (ground[1]-ground[0])*fps/(frames[1]-frames[0]))
-        v0g = np.array(
-            [
-                velocity_guess[0],
-                velocity_guess[1],
-                1.0,
-            ]
-        )
+        # Soft hitter-depth launch anchor from players.json when geometrically
+        # consistent with the first observation ray (pins monocular depth & z0).
+        launch = None
+        if pframes:
+            feet = hitter_feet(
+                shot.hit_frame, shot.player_id, shot.player, pframes, pstride,
+                points, net_y,
+            )
+            dt_hit = float(times[frames[0]] - times[shot.hit_frame]) if 'timestamps_s' in track else (frames[0] - shot.hit_frame) / fps
+            if feet is not None and launch_consistent_with_ray(img[0], feet, dt_hit, *pose):
+                launch = {"xy": (float(feet[0]), float(feet[1])), "dt_hit": max(0.0, dt_hit)}
+
+        # initial guesses: hitter ray-depth p0 (fallback ground z~1m) and
+        # multi-frame linear homography velocity (reduces 50/60fps 2-frame noise)
+        m_init = min(len(img), max(3, int(round(5 * fps / REF_FPS))))
+        ground = mapper.to_court(img[:m_init])
+        p0g = init_p0_from_launch(img[0], launch["xy"], *pose) if launch is not None else None
+        if p0g is None:
+            p0g = np.array([ground[0, 0], ground[0, 1], 1.0])
+        t_init = (times[frames[:m_init]] - times[frames[0]] if 'timestamps_s' in track
+                  else np.array([f - frames[0] for f in frames[:m_init]], dtype=np.float64) / fps)
+        if len(t_init) >= 2 and t_init[-1] > 1e-6:
+            sol, *_ = np.linalg.lstsq(np.vstack([t_init, np.ones_like(t_init)]).T, ground, rcond=None)
+            velocity_guess = sol[0]
+        else:
+            velocity_guess = np.zeros(2)
+        v0g = np.array([velocity_guess[0], velocity_guess[1], 1.0])
         offsets = [f - frames[0] for f in frames]
         clock_options = ({'time_offsets_s': (times[frames]-times[frames[0]]).tolist()}
                          if 'timestamps_s' in track else {})
+        launch_options = {'launch': launch} if launch is not None else {}
         fit = fit_shot(
             img, fps, *pose, p0_guess=p0g, v0_guess=v0g,
             frame_offsets=offsets,
             anchor=anchor,
             **clock_options,
+            **launch_options,
         )
         accepted = False
         if fit is None:
@@ -460,7 +555,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
                 if spec is not None:
                     shot.net_clearance_m = net_clearance(fit, spec)
             updated += 1
-        if lifter is not None and lifter_applies(anchor, accepted):
+        if lifter is not None and lifter_applies(anchor, accepted, launch=launch):
             lifted = lifter.predict_speed(
                 img, offsets, fps, mapper, pose, fit if accepted else None, **clock_options
             )

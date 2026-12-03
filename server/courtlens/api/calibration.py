@@ -208,7 +208,7 @@ def auto_calibration(clip_id: str, sport: str = "tennis", t: float = 0.0) -> dic
     open with a splash screen calibrate from a later frame)."""
     import cv2
 
-    from courtlens.court.calibrate import pose_is_sane
+    from courtlens.court.calibrate import pose_is_sane, select_inlier_points
     from courtlens.models_ml.court_keypoints import CourtKeypointDetector
 
     frame = clip_dir(clip_id) / f"frame_{t:.2f}.jpg"
@@ -249,22 +249,29 @@ def auto_calibration(clip_id: str, sport: str = "tennis", t: float = 0.0) -> dic
         clip = s.get(Clip, clip_id)
     spec = get_spec(sport)
     candidates = []
+    size = (clip.width, clip.height)
     for p in proposals:
+        sel = select_inlier_points(spec, p, size)
+        if sel is not None:
+            inl, _ = sel
+            candidates.append(inl)
+            candidates.append(_refine_points(spec, inl, frame, size))
         candidates.append(p)
-        candidates.append(
-            _refine_points(spec, p, frame, (clip.width, clip.height))
-        )
-    best_points, best_err = None, None
+        candidates.append(_refine_points(spec, p, frame, size))
+    best_points, best_key = None, None
     for cand in candidates:
         try:
-            res = calibrate(spec, cand, (clip.width, clip.height))
+            res = calibrate(spec, cand, size)
         except ValueError:
             continue
         if not pose_is_sane(res, spec):
             continue
         err = res.pose_reproj_error_px or 1e9
-        if best_err is None or err < best_err:
-            best_points, best_err = cand, err
+        n_used = len(cand) - len(res.dropped_points)
+        # Prefer sane solves with low error (tie-break toward more inlier points)
+        key = (-err, n_used)
+        if best_key is None or key > best_key:
+            best_points, best_key = cand, key
     if best_points is None:
         raise HTTPException(422, "auto-calibration failed — calibrate manually")
     return create_calibration(

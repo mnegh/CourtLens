@@ -188,3 +188,37 @@ def test_spin_stage_uses_raw_evidence_and_clears_stale_results(tmp_path, monkeyp
             assert shot.speed_kmh_3d is None and shot.net_clearance_m is None
             assert shot.spin == 'unknown' and shot.spin_confidence == 0
     engine.dispose()
+
+
+def test_hitter_launch_anchor_pins_high_smash_height_and_speed():
+    import cv2
+    from courtlens.pipeline.spin import init_p0_from_launch, launch_consistent_with_ray
+
+    k, rvec, tvec = camera()
+    # Overhead smash launched from z=2.4 m (far from the fixed z=1.0 m default)
+    p0_true = np.array([4.0, 6.0, 2.4])
+    v0_true = np.array([2.0, 18.0, -3.0])
+    pts3 = _simulate(p0_true, v0_true, -0.015, 22, 1.0 / FPS)
+    proj, _ = cv2.projectPoints(pts3, rvec, tvec, k, None)
+    img = proj.reshape(-1, 2)[2:]  # skip first 2 frames (contact occlusion)
+    offs = list(range(len(img)))
+    feet_xy = (4.2, 5.8)  # hitter feet near launch
+    dt_hit = 2.0 / FPS
+
+    assert launch_consistent_with_ray(img[0], feet_xy, dt_hit, k, None, rvec, tvec)
+    assert not launch_consistent_with_ray(img[0], (9.5, 18.0), dt_hit, k, None, rvec, tvec)
+
+    p0_g = init_p0_from_launch(img[0], feet_xy, k, None, rvec, tvec)
+    assert p0_g is not None and abs(p0_g[2] - pts3[2, 2]) < 0.6
+
+    fit = fit_shot(
+        img, FPS, k, None, rvec, tvec,
+        p0_guess=p0_g, v0_guess=np.array([1.0, 15.0, 0.0]),
+        frame_offsets=offs, launch={"xy": feet_xy, "dt_hit": dt_hit},
+    )
+    assert fit is not None
+    assert abs(fit["speed_ms"] - float(np.linalg.norm(v0_true))) / float(np.linalg.norm(v0_true)) < 0.12
+    assert abs(fit["p0"][2] - pts3[2, 2]) < 0.25
+    assert lifter_applies(None, True, launch={"xy": feet_xy, "dt_hit": dt_hit}) is False
+    assert lifter_applies(None, False, launch={"xy": feet_xy, "dt_hit": dt_hit}) is True
+

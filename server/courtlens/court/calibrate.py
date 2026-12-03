@@ -421,3 +421,59 @@ class CourtMapper:
         und = self.undistort(points_px)
         w = und @ self.h_ci[2, :2] + self.h_ci[2, 2]
         return (np.sign(w) == self._ground_sign)
+
+
+def select_inlier_points(
+    spec: CourtSpec,
+    points: dict[str, tuple[float, float]],
+    image_size: tuple[int, int],
+    max_drop: int = 2,
+    tol_frac: float = 0.012,
+) -> tuple[dict[str, tuple[float, float]], CalibrationResult] | None:
+    """Robust subset selection over detected court keypoints.
+
+    Auto-calibration on unseen venues can occasionally place 1-2 keypoints on a
+    wrong line hundreds of pixels away, corrupting greedy worst-residual
+    rejection. Exhaustively tests dropping up to `max_drop` points, scores each
+    physically-sane solve by how many original proposals it explains within
+    `tol_frac * width`, and re-solves on the winning inlier set.
+    """
+    from itertools import combinations
+
+    tol = tol_frac * image_size[0]
+    ids = sorted(points)
+    if len(ids) < MIN_POINTS_POSE:
+        return None
+    best = None  # ((n_inliers, -mean_err), inlier_ids)
+    for drop in range(0, min(max_drop, max(len(ids) - MIN_POINTS_POSE, 0)) + 1):
+        for sub in combinations(ids, len(ids) - drop):
+            try:
+                res = calibrate(spec, {k: points[k] for k in sub}, image_size)
+            except ValueError:
+                continue
+            if res.camera_matrix is None or not pose_is_sane(res, spec):
+                continue
+            xyz = np.array([spec.keypoints[k].xyz for k in ids], dtype=np.float64)
+            proj, _ = cv2.projectPoints(
+                xyz, np.array(res.rvec), np.array(res.tvec),
+                np.array(res.camera_matrix), np.array(res.dist_coeffs),
+            )
+            err = np.linalg.norm(
+                proj.reshape(-1, 2) - np.array([points[k] for k in ids]), axis=1
+            )
+            keep = [k for k, e in zip(ids, err) if e <= tol]
+            mean_e = float(np.mean([e for e in err if e <= tol])) if keep else float("inf")
+            key = (len(keep), -mean_e)
+            if best is None or key > best[0]:
+                best = (key, keep)
+    if best is None or len(best[1]) < MIN_POINTS_POSE:
+        return None
+    inl = {k: points[k] for k in best[1]}
+    try:
+        res = calibrate(spec, inl, image_size)
+    except ValueError:
+        return None
+    if res.camera_matrix is None or not pose_is_sane(res, spec):
+        return None
+    return inl, res
+
