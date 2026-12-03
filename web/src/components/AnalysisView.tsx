@@ -947,22 +947,31 @@ export default function AnalysisView({
   }, [busy, settledJobs, reload]);
 
   useEffect(() => {
-    // FastAPI @router.get routes don't answer HEAD (404), so probe with a
-    // 1-byte ranged GET and abort as soon as the status is known.
+    // Always bypass HTTP cache on the probe so re-rendered videos never inherit
+    // a heuristically-cached ETag / Last-Modified from an older render.
     let alive = true;
     const ctrl = new AbortController();
     fetch(api.fxVideoUrl(clip.id), {
-      headers: { Range: "bytes=0-0" },
+      method: "HEAD",
+      cache: "no-store",
       signal: ctrl.signal,
     })
       .then((r) => {
         if (alive) {
           setFxOk(r.ok);
-          setFxVer(r.headers.get("last-modified") ?? "");
+          setFxVer(
+            r.ok
+              ? (r.headers.get("etag") ?? r.headers.get("last-modified") ?? "")
+              : "",
+          );
         }
-        ctrl.abort();
       })
-      .catch(() => alive && setFxOk(false));
+      .catch(() => {
+        if (alive) {
+          setFxOk(false);
+          setFxVer("");
+        }
+      });
     return () => {
       alive = false;
       ctrl.abort();
@@ -1151,7 +1160,7 @@ export default function AnalysisView({
                 {fxOk && (
                   <a
                     className="btn-accent"
-                    href={api.fxVideoUrl(clip.id)}
+                    href={api.fxVideoUrl(clip.id, fxVer)}
                     download={`${clip.original_name.replace(/\.[^.]+$/, "")}_fx.mp4`}
                   >
                     ↓ DOWNLOAD MP4

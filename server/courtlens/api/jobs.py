@@ -10,7 +10,7 @@ heartbeat so proxies don't kill the idle connection.
 import asyncio
 import json
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from sqlmodel import select
 
@@ -33,12 +33,12 @@ def _snapshot() -> dict[str, list[dict]]:
 
 
 @router.get("/stream")
-async def stream_jobs() -> StreamingResponse:
+async def stream_jobs(request: Request) -> StreamingResponse:
     async def gen():
         sent: dict[str, str] = {}
         idle = 0.0
         first = True
-        while True:
+        while not await request.is_disconnected():
             snap = await asyncio.to_thread(_snapshot)
             delta = {}
             for cid, jobs in snap.items():

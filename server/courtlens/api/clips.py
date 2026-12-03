@@ -15,6 +15,7 @@ from courtlens.api.lifecycle import require_idle, invalidate_analysis
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+NO_CACHE_HEADERS = {"Cache-Control": "no-cache"}
 
 
 @router.get("")
@@ -94,15 +95,15 @@ def get_trail_video(clip_id: str) -> FileResponse:
     path = clip_dir(clip_id) / "render_trail.mp4"
     if not path.exists():
         raise HTTPException(404, "trail render not ready")
-    return FileResponse(path, media_type="video/mp4")
+    return FileResponse(path, media_type="video/mp4", headers=NO_CACHE_HEADERS)
 
 
-@router.get("/{clip_id}/render/fx")
+@router.api_route("/{clip_id}/render/fx", methods=["GET", "HEAD"])
 def get_fx_video(clip_id: str) -> FileResponse:
     path = clip_dir(clip_id) / "render_fx.mp4"
     if not path.exists():
         raise HTTPException(404, "fx render not ready")
-    return FileResponse(path, media_type="video/mp4")
+    return FileResponse(path, media_type="video/mp4", headers=NO_CACHE_HEADERS)
 
 
 PLAYER_IDS = ("near_a", "near_b", "far_a", "far_b")
@@ -117,7 +118,7 @@ def get_heatmap(clip_id: str, player: str | None = None) -> FileResponse:
     path = clip_dir(clip_id) / name
     if not path.exists():
         raise HTTPException(404, "heatmap not ready (run detect_players)")
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(path, media_type="image/png", headers=NO_CACHE_HEADERS)
 
 
 @router.get("/{clip_id}/players")
@@ -174,7 +175,7 @@ def get_highlight(clip_id: str, name: str) -> FileResponse:
     path = clip_dir(clip_id) / "highlights" / name
     if not path.exists():
         raise HTTPException(404, "highlight not found")
-    return FileResponse(path, media_type="video/mp4", filename=name)
+    return FileResponse(path, media_type="video/mp4", filename=name, headers=NO_CACHE_HEADERS)
 
 
 @router.post("/{clip_id}/jobs/cancel")

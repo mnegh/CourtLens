@@ -184,7 +184,8 @@ def _run_job(job: Job) -> None:
                 raise JobCancelled()
             clip_fields.setdefault("status", STAGE_DONE_STATUS.get(job.stage, "ready"))
             for key, value in clip_fields.items():
-                setattr(clip, key, value)
+                if key in Clip.model_fields:
+                    setattr(clip, key, value)
             current.status = "done"
             current.progress = 1.0
             current.updated_at = datetime.now(timezone.utc)

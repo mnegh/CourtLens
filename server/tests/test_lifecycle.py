@@ -316,3 +316,32 @@ def test_ingest_cancel_stops_encoder(monkeypatch):
     with pytest.raises(worker.JobCancelled):
         ingest._run_ffmpeg_with_progress([], 1., cancel)
     assert proc.killed and proc.waited
+
+
+def test_fx_video_supports_head_no_cache_and_updates_etag_on_rerender(env):
+    client, cdir = env
+    assert client.head("/api/clips/clip/render/fx").status_code == 404
+
+    fx = cdir / "render_fx.mp4"
+    fx.write_bytes(b"old-render-bytes")
+    h1 = client.head("/api/clips/clip/render/fx")
+    assert h1.status_code == 200
+    assert h1.content == b""
+    assert h1.headers["cache-control"] == "no-cache"
+    assert h1.headers["etag"]
+
+    g1 = client.get("/api/clips/clip/render/fx")
+    assert g1.status_code == 200
+    assert g1.headers["cache-control"] == "no-cache"
+    assert g1.content == b"old-render-bytes"
+
+    fx.write_bytes(b"new-render-bytes-longer")
+    h2 = client.head("/api/clips/clip/render/fx")
+    assert h2.status_code == 200
+    assert h2.headers["cache-control"] == "no-cache"
+    assert h2.headers["etag"] != h1.headers["etag"]
+
+    (cdir / "heatmap.png").write_bytes(b"\x89PNG")
+    hm = client.get("/api/clips/clip/heatmap")
+    assert hm.status_code == 200
+    assert hm.headers["cache-control"] == "no-cache"

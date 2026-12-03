@@ -8,7 +8,7 @@ install:
 	cd web && npm install
 
 api:
-	uv run uvicorn courtlens.main:app --reload --port 8008
+	uv run uvicorn courtlens.main:app --reload --reload-dir server/courtlens --timeout-graceful-shutdown 2 --port 8008
 
 worker:
 	uv run python -m courtlens.worker

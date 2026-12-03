@@ -118,3 +118,31 @@ def test_struct_classifier_and_fusion_maths(tmp_path):
     fused = lp.fuse_probabilities(np.full(5, 0.2), got, 0.45)
     assert np.allclose(fused, 0.45 * 0.2 + 0.55 * got)
 
+
+def test_worker_run_job_ignores_non_clip_stage_metadata(tmp_path, monkeypatch):
+    from sqlmodel import SQLModel, create_engine, select
+    from courtlens import config, db, worker
+    from courtlens.db.models import Clip, Job
+
+    engine = create_engine(f"sqlite:///{tmp_path}/w.sqlite")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(config, "CLIPS_DIR", tmp_path / "clips")
+    config.clip_dir("c1").mkdir(parents=True)
+    with db.session() as s:
+        s.add(Clip(id="c1", original_name="v.mp4", status="ready"))
+        job = Job(id="j1", clip_id="c1", stage="detect_play_state", status="running")
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+    worker._run_job(job)
+    with db.session() as s:
+        j = s.get(Job, "j1")
+        c = s.get(Clip, "c1")
+        nxt = s.exec(select(Job).where(Job.clip_id == "c1", Job.stage == "detect_events")).first()
+        assert j.status == "done" and j.error is None
+        assert c.status == "ready"
+        assert nxt is not None and nxt.status == "pending"
+    engine.dispose()
+
+
