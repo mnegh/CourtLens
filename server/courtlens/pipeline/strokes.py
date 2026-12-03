@@ -88,6 +88,40 @@ def _crop(frame: np.ndarray, box: list) -> np.ndarray | None:
     return frame[y1:y2, x1:x2], (x1, y1)
 
 
+def _hitter_box(shot, points: list, pframes: dict[int, list], stride: int) -> list | None:
+    """Select the hitter's bounding box around `shot.hit_frame`.
+
+    Prefers the attributed `shot.player_id` (nearest sampled frame) so occluded
+    or swing-proposed hits with `points[hit_frame] is None` are still classified
+    and overlapping foreground players cannot steal the crop. Falls back to the
+    person closest to the ball when no matching `pid` is available.
+    """
+    cand_frames = [
+        f for f in range(shot.hit_frame - stride, shot.hit_frame + stride + 1)
+        if f in pframes and pframes[f]
+    ]
+    if not cand_frames:
+        return None
+    if getattr(shot, "player_id", None):
+        for f in sorted(cand_frames, key=lambda fr: abs(fr - shot.hit_frame)):
+            for p in pframes[f]:
+                if p.get("pid") == shot.player_id:
+                    return p["box"]
+    ball = points[shot.hit_frame] if 0 <= shot.hit_frame < len(points) else None
+    if ball is None:
+        return None
+    best_d = 1e9
+    box = None
+    for f in cand_frames:
+        for p in pframes[f]:
+            bx = p["box"]
+            cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+            d = float(np.hypot(cx - ball[0], cy - ball[1]))
+            if d < best_d:
+                best_d, box = d, bx
+    return box
+
+
 def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     cdir = clip_dir(clip_id)
     players_file = cdir / "players.json"
@@ -135,21 +169,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     reach = max(centers) + max(spans) if sport == "padel" else 1
     prepared = []  # (shot, box), sorted by hit frame for the streaming pass
     for shot in shots:
-        cand_frames = [
-            f for f in range(shot.hit_frame - stride, shot.hit_frame + stride + 1)
-            if f in pframes and pframes[f]
-        ]
-        ball = points[shot.hit_frame] if shot.hit_frame < len(points) else None
-        box = None
-        if cand_frames and ball is not None:
-            best_d = 1e9
-            for f in cand_frames:
-                for p in pframes[f]:
-                    bx = p["box"]
-                    cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
-                    d = float(np.hypot(cx - ball[0], cy - ball[1]))
-                    if d < best_d:
-                        best_d, box = d, bx
+        box = _hitter_box(shot, points, pframes, stride)
         if box is None or box[3] - box[1] < MIN_BOX_H:
             shot.stroke = "unknown"
         else:

@@ -93,3 +93,28 @@ def test_hmm_smoothing_removes_a_blip_and_keeps_long_runs():
 def test_hmm_smoothing_of_a_constant_series_is_the_identity_side():
     s = lp.hmm_smooth(np.full(50, 0.8), 0.01)
     assert (s > 0.8).all()  # evidence accumulates; never flips state
+
+
+def test_struct_classifier_and_fusion_maths(tmp_path):
+    d = len(lp.STRUCT_FEATURES)
+    rng = np.random.default_rng(1)
+    payload = dict(
+        features=list(lp.STRUCT_FEATURES),
+        mean=rng.normal(size=d).tolist(),
+        scale=rng.uniform(0.5, 2.0, d).tolist(),
+        coef=rng.normal(size=d).tolist(),
+        intercept=0.25,
+        threshold=0.45,
+        fuse_dino_weight=0.45,
+        fuse_threshold=0.45,
+    )
+    wp = tmp_path / "struct.json"
+    wp.write_text(json.dumps(payload))
+    X = rng.normal(size=(5, d))
+    z = (X - np.array(payload["mean"])) / np.array(payload["scale"])
+    ref = 1.0 / (1.0 + np.exp(-(z @ np.array(payload["coef"]) + 0.25)))
+    got = lp.StructClassifier(wp).predict(X)
+    assert np.allclose(got, ref)
+    fused = lp.fuse_probabilities(np.full(5, 0.2), got, 0.45)
+    assert np.allclose(fused, 0.45 * 0.2 + 0.55 * got)
+

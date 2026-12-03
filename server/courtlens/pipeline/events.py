@@ -71,6 +71,18 @@ WALL_SOURCES: tuple = ()
 HANDLING_MAX_GAP_S = 2.5  # links longer than this are separated by rally logic anyway
 HANDLING_TRAVEL_FRAC = 0.13  # of frame width (~250 px at 1920)
 HANDLING_MIN_HITS = 2
+# Inter-segment ray-intersection hit proposals (padel): when a hard hit or
+# off-frame deflection splits tracking into two consecutive segments, the
+# event classifier pads both ends with None and cannot see the velocity turn.
+# Intersecting the outgoing ray of segment A and incoming ray of segment B
+# recovers those boundary contacts before gating.
+JUNCTION_HITS_ENABLED = True
+JUNCTION_MAX_GAP_S = 0.60
+JUNCTION_MIN_TURN_DEG = 25.0
+JUNCTION_MAX_MISS_PX = 80.0
+JUNCTION_MIN_SPEED_PX_S = 150.0
+JUNCTION_MAX_RESID_PX = 12.0
+JUNCTION_EXISTING_GAP_S = 0.20
 # The frame windows above (V_SMOOTH, REFINE_WINDOW/FIT/GATE, MERGE_WINDOW,
 # AUDIO_WINDOW) are durations tuned on ~30 fps footage — occlusion fills,
 # smoothing spans and merge tolerances are physical-time phenomena, so
@@ -520,6 +532,83 @@ def drop_handling_touches(
     return out, dropped
 
 
+def propose_segment_junctions(
+    track: dict,
+    existing_events: list[dict],
+    mapper=None,
+) -> list[dict]:
+    """Propose `hit` contacts where consecutive track segments meet inside a gap.
+
+    Hard strikes and off-frame deflections often break `_associate` into two
+    segments; `EventClassifier.scan` pads segment boundaries with None, so its
+    turn/velocity features are NaN there. Fits constant-velocity rays to the
+    trailing accepted points of segment A and leading accepted points of
+    segment B; proposes a hit when they turn sharply and meet inside the gap
+    with no existing event nearby.
+    """
+    from courtlens.pipeline.tracking import _fit_velocity
+
+    pts = track.get("points_raw") or track["points"]
+    acc = track.get("accepted") or [p is not None for p in pts]
+    segs = track.get("segments") or []
+    cuts = set(track.get("break_frames") or [])
+    fps = float(track.get("fps") or REF_FPS)
+    width = float(track.get("width") or 1920.0)
+    scale = width / 1920.0
+    max_gap = int(round(JUNCTION_MAX_GAP_S * fps))
+    fit_span = max(4, int(round(0.25 * fps)))
+    existing_f = [e["frame"] for e in existing_events]
+    gap_ex = JUNCTION_EXISTING_GAP_S * fps
+
+    proposals: list[dict] = []
+    for (s1, e1), (s2, e2) in zip(segs, segs[1:]):
+        gap = s2 - e1
+        if gap <= 0 or gap > max_gap:
+            continue
+        if any(e1 < c <= s2 for c in cuts):
+            continue
+        left = [f for f in range(max(s1, e1 - fit_span), e1 + 1) if pts[f] is not None and acc[f]][-6:]
+        right = [f for f in range(s2, min(e2, s2 + fit_span) + 1) if pts[f] is not None and acc[f]][:6]
+        if len(left) < 3 or len(right) < 3:
+            continue
+        vl, rl = _fit_velocity(pts, left)
+        vr, rr = _fit_velocity(pts, right)
+        sl = float(np.linalg.norm(vl)) * fps / scale
+        sr = float(np.linalg.norm(vr)) * fps / scale
+        if min(sl, sr) < JUNCTION_MIN_SPEED_PX_S:
+            continue
+        if max(rl, rr) > JUNCTION_MAX_RESID_PX * scale:
+            continue
+        cosang = float(np.dot(vl, vr) / max(1e-9, np.linalg.norm(vl) * np.linalg.norm(vr)))
+        ang = float(np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0))))
+        if ang < JUNCTION_MIN_TURN_DEG:
+            continue
+        a, b = left[-1], right[0]
+        pa, pb = np.asarray(pts[a], dtype=np.float64), np.asarray(pts[b], dtype=np.float64)
+        c0 = (pa - vl * a) - (pb - vr * b)
+        dv = vl - vr
+        d2 = float(np.dot(dv, dv))
+        if d2 < 1e-9:
+            continue
+        t_star = -float(np.dot(c0, dv)) / d2
+        if not (a - 2 <= t_star <= b + 2):
+            continue
+        miss = float(np.linalg.norm(c0 + dv * t_star)) / scale
+        if miss > JUNCTION_MAX_MISS_PX:
+            continue
+        f_star = int(round(np.clip(t_star, 0, len(pts) - 1)))
+        if any(abs(f_star - ef) <= gap_ex for ef in existing_f):
+            continue
+        vtx = ((pa + vl * (t_star - a)) + (pb + vr * (t_star - b))) / 2.0
+        ev: dict = {"frame": f_star, "type": "hit", "confidence": 0.80}
+        if mapper is not None:
+            c = mapper.to_court(np.array([vtx]))
+            ev["court_x"], ev["court_y"] = float(c[0, 0]), float(c[0, 1])
+        proposals.append(ev)
+        existing_f.append(f_star)
+    return proposals
+
+
 def contact_fit_bounds(segment, event_frames, index):
     """Exclude neighboring contacts from the observations supporting a fit."""
     first, last = segment
@@ -959,10 +1048,23 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
 
     # Hit proposals from player swings (stored poses; off unless enabled).
     swing_hits = []
+    swing_series = None
+    from courtlens.pipeline import event_postprocess
     from courtlens.pipeline import swing_hits as swing_hits_mod
-    if swing_hits_mod.ENABLED and sport == "padel" and players_file.exists():
-        swing_hits = swing_hits_mod.propose(events, track, json.loads(players_file.read_text()), mapper)
+    if sport == "padel" and players_file.exists() and (swing_hits_mod.ENABLED or event_postprocess.RETYPE_ENABLED):
+        swing_series = swing_hits_mod.compute_series(track, json.loads(players_file.read_text()))
+    if swing_hits_mod.ENABLED and swing_series is not None:
+        swing_hits = swing_hits_mod.propose(events, track, {}, mapper, series=swing_series)
         events = sorted(events + swing_hits, key=lambda ev: ev["frame"])
+
+    # Inter-segment ray-intersection hit proposals (track breaks & off-frame turns).
+    junction_hits = []
+    if sport == "padel" and JUNCTION_HITS_ENABLED:
+        junction_hits = propose_segment_junctions(track, events, mapper)
+        if junction_hits:
+            if players_file.exists():
+                attribute_hits(junction_hits, pts, pframes, stride, spec.length / 2)
+            events = sorted(events + junction_hits, key=lambda ev: ev["frame"])
 
     # Live-play gate (detect_play_state; padel on GPU): auto events in predicted
     # dead play are dropped. Unseen-venue test: P 0.181 -> 0.338, R 0.588 -> 0.515
@@ -979,6 +1081,15 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         from courtlens.pipeline.player_context_filter import post_gate_filter
         events, post_gate_filtered = post_gate_filter(events, track, pframes, stride,
                                                       gate_ran=load_play_state(cdir) is not None)
+
+    # Duplicate-hit NMS, then swing-based bounce -> hit retype (padel; train-only choices,
+    # see event_postprocess).
+    hit_nms_dropped, swing_retyped = [], []
+    if sport == "padel":
+        if event_postprocess.HIT_NMS_ENABLED:
+            events, hit_nms_dropped = event_postprocess.hit_nms(events, track["fps"])
+        if event_postprocess.RETYPE_ENABLED:
+            events, swing_retyped = event_postprocess.retype_bounces(events, swing_series, track["fps"])
 
     with session() as s:
         reviewed = [
@@ -1044,6 +1155,9 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         "dead_play_events": dead_play_events,
         "post_gate_context_filtered": post_gate_filtered,
         "swing_hits": [ev["frame"] for ev in swing_hits],
+        "junction_hits": [ev["frame"] for ev in junction_hits],
+        "hit_nms_dropped": [ev["frame"] for ev in hit_nms_dropped],
+        "swing_retyped": swing_retyped,
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
         "retyped_contacts": retyped,
         "floor_retyped_contacts": floor_retyped,

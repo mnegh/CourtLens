@@ -72,17 +72,29 @@ def swing_series(track: dict, pdata: dict, booster) -> tuple[list[int], np.ndarr
     return frames, p, who
 
 
-def propose(events: list[dict], track: dict, pdata: dict, mapper=None, booster=None) -> list[dict]:
-    """New `hit` events at swing peaks with no existing event nearby."""
-    if booster is None:
-        import lightgbm as lgb
+def load_booster():
+    import lightgbm as lgb
 
-        from courtlens.pipeline.strokes import MODEL_PATHS
-        if not MODEL_PATHS["padel"].exists():
+    from courtlens.pipeline.strokes import MODEL_PATHS
+    if not MODEL_PATHS["padel"].exists():
+        return None
+    return lgb.Booster(model_file=str(MODEL_PATHS["padel"]))
+
+
+def compute_series(track: dict, pdata: dict, booster=None):
+    """swing_series with the shipped padel stroke model; None when the model is missing."""
+    booster = booster if booster is not None else load_booster()
+    return None if booster is None else swing_series(track, pdata, booster)
+
+
+def propose(events: list[dict], track: dict, pdata: dict, mapper=None, booster=None, series=None) -> list[dict]:
+    """New `hit` events at swing peaks with no existing event nearby."""
+    if series is None:
+        series = compute_series(track, pdata, booster)
+        if series is None:
             return []
-        booster = lgb.Booster(model_file=str(MODEL_PATHS["padel"]))
     fps = track["fps"]
-    frames, p, who = swing_series(track, pdata, booster)
+    frames, p, who = series
     taken: list[int] = []
     for i in np.argsort(-p):
         if p[i] < SWING_THRESHOLD:

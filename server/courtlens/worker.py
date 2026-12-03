@@ -69,9 +69,9 @@ STAGES = {
 CHAIN = {
     "refresh_shots": "infer_spin",
     "detect_ball": "detect_players",
-    "detect_players": "detect_play_state",
-    "detect_play_state": "build_track",
-    "build_track": "detect_events",
+    "detect_players": "build_track",
+    "build_track": "detect_play_state",
+    "detect_play_state": "detect_events",
     "detect_events": "infer_spin",
     "infer_spin": "classify_strokes",
     "classify_strokes": "segment_rallies",
