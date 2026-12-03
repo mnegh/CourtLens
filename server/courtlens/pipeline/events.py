@@ -968,7 +968,17 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
     # dead play are dropped. Unseen-venue test: P 0.181 -> 0.338, R 0.588 -> 0.515
     # (the unseen-venue benchmark notes 2026-11-28). No play_state.json -> no-op.
     from courtlens.pipeline.live_play import gate_events
+    from courtlens.pipeline.live_play import load as load_play_state
     events, dead_play_events = gate_events(events, cdir)
+
+    # Player-context filter refitted on gated events (held balls, pre-serve
+    # bounces and feeds next to a player). Only behind a gate that ran: its
+    # threshold was chosen on gated events.
+    post_gate_filtered = []
+    if sport == "padel" and players_file.exists():
+        from courtlens.pipeline.player_context_filter import post_gate_filter
+        events, post_gate_filtered = post_gate_filter(events, track, pframes, stride,
+                                                      gate_ran=load_play_state(cdir) is not None)
 
     with session() as s:
         reviewed = [
@@ -1032,6 +1042,7 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         "service_launches": [c for c in service_context if c["frame"] in kept_frames],
         "unused_wall_kinks": unused_wall_kinks,
         "dead_play_events": dead_play_events,
+        "post_gate_context_filtered": post_gate_filtered,
         "swing_hits": [ev["frame"] for ev in swing_hits],
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],
         "retyped_contacts": retyped,

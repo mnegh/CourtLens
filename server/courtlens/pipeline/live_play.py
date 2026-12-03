@@ -2,8 +2,9 @@
 
 Padel clips on a CUDA GPU only (the DINOv2-large pass is ~4-5 min per hour of
 video on an RTX 3080 Ti); otherwise the stage writes nothing and the gate is a
-no-op. Output: <clip>/play_state.json with sample frames, p(live) per sample and
-the decision threshold.
+no-op. Output: <clip>/play_state.json with sample frames, p(live) per sample
+(HMM-smoothed; the classifier output is kept as p_live_raw) and the decision
+threshold.
 
 Gate (measured on the unseen-venue benchmark, the unseen-venue benchmark notes
 2026-11-28): auto events with p(live) < threshold are dropped in detect_events
@@ -67,10 +68,12 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             return {"skipped": "no frames"}
         np.savez(cache, key=key, backbone=lp.BACKBONE, frames=np.array(frames), emb=emb, fps=fps, step=step)
     clf = lp.Classifier()
-    p = clf.predict(lp.temporal_features(emb, fps / step))
+    p_raw = clf.predict(lp.temporal_features(emb, fps / step))
+    p = lp.hmm_smooth(p_raw, lp.SWITCH)
     out.write_text(json.dumps(dict(model=lp.WEIGHTS.name, backbone=lp.BACKBONE, fps=fps, step=step,
-                                   threshold=clf.threshold, frames=frames,
-                                   p_live=[round(float(v), 4) for v in p])))
+                                   threshold=clf.threshold, switch=lp.SWITCH, frames=frames,
+                                   p_live=[round(float(v), 4) for v in p],
+                                   p_live_raw=[round(float(v), 4) for v in p_raw])))
     live = float(np.mean(p >= clf.threshold))
     print(f"[detect_play_state] {clip_id}: {len(frames)} samples, {live:.0%} live", flush=True)
     on_progress(1.0)

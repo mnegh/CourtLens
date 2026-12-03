@@ -79,3 +79,17 @@ def test_stage_skips_and_clears_stale_output(tmp_path, monkeypatch, case):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: case != "no CUDA")
     assert live_play.run("c", lambda _: None) == {"skipped": case}
     assert not (cdir / "play_state.json").exists()
+
+
+def test_hmm_smoothing_removes_a_blip_and_keeps_long_runs():
+    p = np.r_[np.full(40, 0.1), 0.9, np.full(40, 0.1), np.full(60, 0.95), np.full(40, 0.05)]
+    s = lp.hmm_smooth(p, 0.01)
+    assert s[40] < 0.5  # one-sample live blip inside a dead stretch
+    assert (s[90:135] > 0.5).all() and (s[150:] < 0.5).all()
+    assert np.array_equal(lp.hmm_smooth(p, 0.0), p)
+    assert lp.SWITCH == 0.01
+
+
+def test_hmm_smoothing_of_a_constant_series_is_the_identity_side():
+    s = lp.hmm_smooth(np.full(50, 0.8), 0.01)
+    assert (s > 0.8).all()  # evidence accumulates; never flips state

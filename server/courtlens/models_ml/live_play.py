@@ -22,6 +22,9 @@ INP_W, INP_H = 518, 294
 RATE_HZ = 7.5
 SCALES_S = (1.0, 3.0)
 WEIGHTS = WEIGHTS_DIR / "live_play_padel.npz"
+# Two-state HMM smoothing of p(live): switch probability per sample (7.5 Hz).
+# Chosen on the train venues (event F1 0.500 -> 0.514); 0 disables.
+SWITCH = 0.01
 
 
 class Embedder:
@@ -66,6 +69,29 @@ def temporal_features(emb: np.ndarray, rate_hz: float) -> np.ndarray:
         hi = np.clip(np.arange(n) + h + 1, 0, n)
         feats.append((c[hi] - c[lo]) / (hi - lo)[:, None])
     return np.hstack(feats)
+
+
+def hmm_smooth(p: np.ndarray, switch: float = SWITCH) -> np.ndarray:
+    """Forward-backward posterior of a symmetric 2-state chain whose emission
+    likelihoods are (1 - p, p) (the classifier is class-balanced, prior 0.5)."""
+    p = np.asarray(p, dtype=np.float64)
+    if switch <= 0 or len(p) == 0:
+        return p
+    t = np.array([[1 - switch, switch], [switch, 1 - switch]])
+    e = np.stack([1 - p, p], 1).clip(1e-6, 1)
+    n = len(p)
+    a = np.zeros((n, 2))
+    b = np.ones((n, 2))
+    a[0] = 0.5 * e[0]
+    a[0] /= a[0].sum()
+    for i in range(1, n):
+        a[i] = (a[i - 1] @ t) * e[i]
+        a[i] /= a[i].sum()
+    for i in range(n - 2, -1, -1):
+        b[i] = t @ (e[i + 1] * b[i + 1])
+        b[i] /= b[i].sum()
+    post = a * b
+    return post[:, 1] / post.sum(1)
 
 
 class Classifier:

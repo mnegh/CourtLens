@@ -21,6 +21,11 @@ import numpy as np
 from courtlens.config import WEIGHTS_DIR
 
 FILTER_PATH = WEIGHTS_DIR / "event_context_filter_padel.json"
+# Same features, refitted on events that survived the live-play gate (and swing
+# proposals); applied after the gate whenever the gate ran. Unseen-venue test:
+# F1 +0.050 (CI +0.025..+0.077), the unseen-venue benchmark notes 2026-11-28.
+POST_GATE_PATH = WEIGHTS_DIR / "event_context_filter_gated_padel.json"
+POST_GATE_ENABLED = True
 EVENT_TYPES = ("hit", "floor_bounce", "wall_bounce")
 FEATURES = ("is_hit", "is_floor", "is_wall", "confidence", "speed_pre", "speed_post",
             "speed_max", "in_box", "dist_player", "tracked", "near_events")
@@ -99,3 +104,16 @@ def filter_events(events: list[dict], track: dict, pframes: dict[int, list], str
             dropped.append(dict(frame=ev["frame"], type=ev["type"], score=round(float(s), 3),
                                 features=dict(zip(FEATURES, (round(v, 3) for v in x)))))
     return kept, dropped
+
+
+def post_gate_filter(events: list[dict], track: dict, pframes: dict[int, list], stride: int,
+                     gate_ran: bool, path: Path | None = None) -> tuple[list[dict], list[dict]]:
+    """The refitted filter behind the live-play gate. No-op when the gate did not
+    run (its threshold was chosen on gated events), when switched off, or
+    without weights."""
+    if not (POST_GATE_ENABLED and gate_ran):
+        return events, []
+    model = load_filter(path or POST_GATE_PATH)
+    if model is None:
+        return events, []
+    return filter_events(events, track, pframes, stride, model)
