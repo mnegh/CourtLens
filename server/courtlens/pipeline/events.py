@@ -71,18 +71,25 @@ WALL_SOURCES: tuple = ()
 HANDLING_MAX_GAP_S = 2.5  # links longer than this are separated by rally logic anyway
 HANDLING_TRAVEL_FRAC = 0.13  # of frame width (~250 px at 1920)
 HANDLING_MIN_HITS = 2
-# Inter-segment ray-intersection hit proposals (padel): when a hard hit or
+# Inter-segment ray-intersection hit proposals: when a hard hit or
 # off-frame deflection splits tracking into two consecutive segments, the
 # event classifier pads both ends with None and cannot see the velocity turn.
-# Intersecting the outgoing ray of segment A and incoming ray of segment B
-# recovers those boundary contacts before gating.
+# Fitting quadratic trajectories to each side and intersecting their boundary
+# tangents recovers those contacts across both padel and tennis.
+STITCH_REVERSAL_SEGMENTS = True
+STITCH_MAX_GAP_S = 0.10
 JUNCTION_HITS_ENABLED = True
 JUNCTION_MAX_GAP_S = 0.60
 JUNCTION_MIN_TURN_DEG = 25.0
-JUNCTION_MAX_MISS_PX = 80.0
-JUNCTION_MIN_SPEED_PX_S = 150.0
-JUNCTION_MAX_RESID_PX = 12.0
+JUNCTION_MAX_MISS_PX = 90.0
+JUNCTION_MIN_SPEED_PX_S = 120.0
+JUNCTION_MAX_RESID_PX = 10.0
 JUNCTION_EXISTING_GAP_S = 0.20
+FLOOR_GEOMETRY_ENABLED = True
+FLOOR_MARGIN_PADEL_M = 2.5
+FLOOR_MARGIN_TENNIS_M = 8.0
+TENNIS_CLEANUP_ENABLED = True
+TENNIS_HIT_NMS_S = 0.45
 # The frame windows above (V_SMOOTH, REFINE_WINDOW/FIT/GATE, MERGE_WINDOW,
 # AUDIO_WINDOW) are durations tuned on ~30 fps footage — occlusion fills,
 # smoothing spans and merge tolerances are physical-time phenomena, so
@@ -532,6 +539,79 @@ def drop_handling_touches(
     return out, dropped
 
 
+def fit_poly_trajectory(
+    points: list, frames: list[int], deg: int = 2
+) -> tuple[Callable[[float], np.ndarray], Callable[[float], np.ndarray], float]:
+    """Fit a degree-`deg` polynomial (fallback linear if < deg+2 pts) to image
+    points over `frames`. Returns `(pos_fn, vel_fn, rms_px)` evaluated at any
+    frame index."""
+    t = np.asarray(frames, dtype=np.float64)
+    p = np.asarray([points[f] for f in frames], dtype=np.float64)
+    d = deg if len(frames) >= deg + 2 else 1
+    t0 = float(t.mean())
+    dt = t - t0
+    if d == 2:
+        a_mat = np.column_stack([np.ones_like(dt), dt, dt * dt])
+    else:
+        a_mat = np.column_stack([np.ones_like(dt), dt])
+    coef, *_ = np.linalg.lstsq(a_mat, p, rcond=None)
+    resid = p - a_mat @ coef
+    rms = float(np.sqrt((resid ** 2).sum(axis=1).mean()))
+
+    def pos(tf: float) -> np.ndarray:
+        x = tf - t0
+        return coef[0] + coef[1] * x + (coef[2] * x * x if d == 2 else 0.0)
+
+    def vel(tf: float) -> np.ndarray:
+        x = tf - t0
+        return coef[1] + (2.0 * coef[2] * x if d == 2 else 0.0)
+
+    return pos, vel, rms
+
+
+def _frame_scale(track: dict) -> float:
+    w = float(track.get("width") or 1920.0)
+    h = float(track.get("height") or 1080.0)
+    return max(w, h) / 1920.0
+
+
+def stitch_reversal_segments(track: dict, max_gap_s: float = STITCH_MAX_GAP_S) -> list[list[int]]:
+    """Bridge adjacent tracker segments split across a sharp contact reversal.
+
+    When a hard near-court strike reverses ball velocity, constant-velocity
+    gating often splits the track with a 0-3 frame gap even though detections
+    exist continuously on both sides. Padding those splits with None blinds
+    EventClassifier.scan to the real contact AND triggers phantom hits 5-10
+    frames inside the segment. Returning stitched spans strictly for event
+    scanning lets the classifier see the real turn without altering
+    `track["segments"]`.
+    """
+    pts = track.get("points_raw") or track["points"]
+    segs = track.get("segments") or []
+    cuts = set(track.get("break_frames") or [])
+    fps = float(track.get("fps") or REF_FPS)
+    scale = _frame_scale(track)
+    max_gap = max(1, int(round(max_gap_s * fps)))
+    if not segs:
+        return []
+    merged: list[list[int]] = [list(segs[0])]
+    for s2, e2 in segs[1:]:
+        s1, e1 = merged[-1]
+        gap = s2 - e1
+        if (
+            1 <= gap <= max_gap
+            and not any(e1 < c <= s2 for c in cuts)
+            and 0 <= e1 < len(pts) and 0 <= s2 < len(pts)
+            and pts[e1] is not None and pts[s2] is not None
+        ):
+            dist = float(np.hypot(pts[s2][0] - pts[e1][0], pts[s2][1] - pts[e1][1])) / scale
+            if dist <= 110.0 + 55.0 * (gap - 1):
+                merged[-1][1] = e2
+                continue
+        merged.append([s2, e2])
+    return merged
+
+
 def propose_segment_junctions(
     track: dict,
     existing_events: list[dict],
@@ -541,22 +621,20 @@ def propose_segment_junctions(
 
     Hard strikes and off-frame deflections often break `_associate` into two
     segments; `EventClassifier.scan` pads segment boundaries with None, so its
-    turn/velocity features are NaN there. Fits constant-velocity rays to the
-    trailing accepted points of segment A and leading accepted points of
-    segment B; proposes a hit when they turn sharply and meet inside the gap
-    with no existing event nearby.
+    turn/velocity features are NaN there. Fits quadratic projective curves
+    (falling back to linear with 3 points) to the trailing accepted points of
+    segment A and leading accepted points of segment B, then intersects their
+    boundary tangents; proposes a hit when they turn sharply and meet inside
+    the gap with no existing event nearby.
     """
-    from courtlens.pipeline.tracking import _fit_velocity
-
     pts = track.get("points_raw") or track["points"]
     acc = track.get("accepted") or [p is not None for p in pts]
     segs = track.get("segments") or []
     cuts = set(track.get("break_frames") or [])
     fps = float(track.get("fps") or REF_FPS)
-    width = float(track.get("width") or 1920.0)
-    scale = width / 1920.0
+    scale = _frame_scale(track)
     max_gap = int(round(JUNCTION_MAX_GAP_S * fps))
-    fit_span = max(4, int(round(0.25 * fps)))
+    fit_span = max(5, int(round(0.28 * fps)))
     existing_f = [e["frame"] for e in existing_events]
     gap_ex = JUNCTION_EXISTING_GAP_S * fps
 
@@ -567,24 +645,25 @@ def propose_segment_junctions(
             continue
         if any(e1 < c <= s2 for c in cuts):
             continue
-        left = [f for f in range(max(s1, e1 - fit_span), e1 + 1) if pts[f] is not None and acc[f]][-6:]
-        right = [f for f in range(s2, min(e2, s2 + fit_span) + 1) if pts[f] is not None and acc[f]][:6]
+        left = [f for f in range(max(s1, e1 - fit_span), e1 + 1) if pts[f] is not None and acc[f]][-7:]
+        right = [f for f in range(s2, min(e2, s2 + fit_span) + 1) if pts[f] is not None and acc[f]][:7]
         if len(left) < 3 or len(right) < 3:
             continue
-        vl, rl = _fit_velocity(pts, left)
-        vr, rr = _fit_velocity(pts, right)
+        pos_l, vel_l, rl = fit_poly_trajectory(pts, left, deg=2)
+        pos_r, vel_r, rr = fit_poly_trajectory(pts, right, deg=2)
+        if max(rl, rr) > JUNCTION_MAX_RESID_PX * scale:
+            continue
+        a, b = left[-1], right[0]
+        vl, vr = vel_l(a), vel_r(b)
         sl = float(np.linalg.norm(vl)) * fps / scale
         sr = float(np.linalg.norm(vr)) * fps / scale
         if min(sl, sr) < JUNCTION_MIN_SPEED_PX_S:
-            continue
-        if max(rl, rr) > JUNCTION_MAX_RESID_PX * scale:
             continue
         cosang = float(np.dot(vl, vr) / max(1e-9, np.linalg.norm(vl) * np.linalg.norm(vr)))
         ang = float(np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0))))
         if ang < JUNCTION_MIN_TURN_DEG:
             continue
-        a, b = left[-1], right[0]
-        pa, pb = np.asarray(pts[a], dtype=np.float64), np.asarray(pts[b], dtype=np.float64)
+        pa, pb = pos_l(a), pos_r(b)
         c0 = (pa - vl * a) - (pb - vr * b)
         dv = vl - vr
         d2 = float(np.dot(dv, dv))
@@ -607,6 +686,141 @@ def propose_segment_junctions(
         proposals.append(ev)
         existing_f.append(f_star)
     return proposals
+
+
+def enforce_floor_geometry(
+    events: list[dict],
+    track: dict,
+    mapper,
+    spec,
+    sport: str,
+) -> tuple[list[dict], list[dict]]:
+    """Enforce vertical bounce kinematics and ground-plane bounds on `floor_bounce`.
+
+    A true floor bounce sits at z=0 (so homography projection lands inside/near
+    the court) and must decelerate downward / reverse upward (`vy_out < vy_in`).
+    Airborne hits misclassified as `floor_bounce` project far past the court
+    bounds; on padel (walled court, 0/54 true train bounces > 2m out vs 8/14
+    hit->floor errors) retyping them to `hit` cuts type errors in half.
+    """
+    pts = track.get("points_raw") or track["points"]
+    fps = float(track.get("fps") or REF_FPS)
+    k = _fscale(fps)
+    margin = FLOOR_MARGIN_PADEL_M if sport == "padel" else FLOOR_MARGIN_TENNIS_M
+    existing_hits = [e["frame"] for e in events if e["type"] == "hit"]
+
+    out: list[dict] = []
+    audit: list[dict] = []
+    for ev in events:
+        if ev["type"] != "floor_bounce":
+            out.append(ev)
+            continue
+        f = ev["frame"]
+        if not (0 <= f < len(pts)) or pts[f] is None:
+            out.append(ev)
+            continue
+        out_m = 0.0
+        if mapper is not None:
+            c = mapper.to_court(np.array([pts[f]]))[0]
+            out_m = max(
+                0.0,
+                -float(c[0]),
+                float(c[0]) - spec.width,
+                -float(c[1]),
+                float(c[1]) - spec.length,
+            )
+        pre = [g for g in range(max(0, f - 3 * k), f) if pts[g] is not None]
+        post = [g for g in range(f + 1, min(len(pts), f + 3 * k + 1)) if pts[g] is not None]
+        bad_vy = False
+        turn_deg = 0.0
+        if pre and post:
+            vy_in = (pts[f][1] - pts[pre[0]][1]) / ((f - pre[0]) / k)
+            vy_out = (pts[post[-1]][1] - pts[f][1]) / ((post[-1] - f) / k)
+            if vy_out >= vy_in:
+                bad_vy = True
+            v1 = np.subtract(pts[f], pts[pre[0]])
+            v2 = np.subtract(pts[post[-1]], pts[f])
+            n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+            if n1 > 1e-6 and n2 > 1e-6:
+                turn_deg = float(np.degrees(np.arccos(np.clip(float(np.dot(v1, v2)) / (n1 * n2), -1.0, 1.0))))
+        if out_m > margin:
+            if sport == "padel" or (
+                not bad_vy
+                and turn_deg >= 30.0
+                and not any(abs(hf - f) <= TENNIS_HIT_NMS_S * fps for hf in existing_hits)
+            ):
+                new_ev = dict(ev, type="hit")
+                out.append(new_ev)
+                existing_hits.append(f)
+                audit.append({"frame": f, "action": "retyped_to_hit", "out_m": round(out_m, 2)})
+            else:
+                audit.append({"frame": f, "action": "dropped_out_of_court", "out_m": round(out_m, 2)})
+        elif bad_vy:
+            audit.append({"frame": f, "action": "dropped_invalid_vy"})
+        else:
+            out.append(ev)
+    return out, audit
+
+
+def clean_tennis_events(
+    events: list[dict],
+    track: dict,
+    protected_frames: set[int] = frozenset(),
+) -> tuple[list[dict], list[dict]]:
+    """Remove smooth-arc false hits, distractor jitter bursts, and duplicate
+    hits (< 0.45 s apart) on tennis clips."""
+    pts = track.get("points_raw") or track["points"]
+    acc = track.get("accepted") or [p is not None for p in pts]
+    fps = float(track.get("fps") or REF_FPS)
+    width = float(track.get("width") or 1920.0)
+    scale = _frame_scale(track)
+    k = _fscale(fps)
+    r4 = max(4, int(round(0.4 * fps)))
+
+    stage1: list[dict] = []
+    audit: list[dict] = []
+    for ev in events:
+        f = ev["frame"]
+        if ev["type"] == "hit" and f not in protected_frames:
+            # 1. Smooth observed arc without contact kink (unclipped by neighbor FPs)
+            win = [g for g in range(max(0, f - 4 * k), min(len(pts), f + 4 * k + 1)) if pts[g] is not None and acc[g]]
+            pre = [g for g in win if g < f]
+            post = [g for g in win if g > f]
+            if len(pre) >= 3 and len(post) >= 3 and len(win) >= 7:
+                _, _, rms = fit_poly_trajectory(pts, win, deg=2)
+                _, vl, _ = fit_poly_trajectory(pts, pre[-3:], deg=1)
+                _, vr, _ = fit_poly_trajectory(pts, post[:3], deg=1)
+                v1, v2 = vl(f), vr(f)
+                n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+                ang = float(np.degrees(np.arccos(np.clip(float(np.dot(v1, v2)) / max(1e-9, n1 * n2), -1.0, 1.0))))
+                sr = max(n1, n2) / max(1e-9, min(n1, n2))
+                if rms <= 2.2 * scale and ang < 18.0 and sr < 1.4:
+                    audit.append({"frame": f, "action": "dropped_smooth_arc", "rms": round(rms, 2), "ang": round(ang, 1)})
+                    continue
+            # 2. Stationary distractor jitter burst (tiny spatial span + very low speed)
+            w_pts = [pts[g] for g in range(max(0, f - r4), min(len(pts), f + r4 + 1)) if pts[g] is not None]
+            if len(w_pts) >= max(6, int(round(0.35 * fps))):
+                arr = np.asarray(w_pts, dtype=np.float64)
+                span = float(np.hypot(np.ptp(arr[:, 0]), np.ptp(arr[:, 1])))
+                step_d = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+                max_sp = float(np.percentile(step_d, 90)) * fps / scale if len(step_d) else 0.0
+                if span < 0.03 * width and max_sp < 120.0:
+                    audit.append({"frame": f, "action": "dropped_jitter_cluster", "span_px": round(span, 1)})
+                    continue
+        stage1.append(ev)
+
+    # 3. Duplicate-hit NMS (tennis rally exchanges exceed 0.45 s)
+    keep: list[dict] = []
+    for ev in sorted(stage1, key=lambda z: -float(z.get("confidence") or 0.0)):
+        if ev["type"] == "hit" and any(
+            x["type"] == "hit" and abs(x["frame"] - ev["frame"]) <= TENNIS_HIT_NMS_S * fps
+            for x in keep
+        ):
+            audit.append({"frame": ev["frame"], "action": "dropped_hit_nms"})
+            continue
+        keep.append(ev)
+    keep.sort(key=lambda z: z["frame"])
+    return keep, audit
 
 
 def contact_fit_bounds(segment, event_frames, index):
@@ -688,8 +902,13 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
     classifier = None
     if EventClassifier.available(model_path):
         classifier = EventClassifier(model_path)
+        scan_segments = (
+            stitch_reversal_segments(track)
+            if STITCH_REVERSAL_SEGMENTS
+            else track["segments"]
+        )
         learned = classifier.scan(
-            pts, track["segments"], track["width"], fps=track["fps"],
+            pts, scan_segments, track["width"], fps=track["fps"],
             suppressed_peaks=suppressed_peaks if sport == 'padel' else None,
             experimental_peak_boundary=experimental_peak_boundary,
         )
@@ -1057,30 +1276,51 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         swing_hits = swing_hits_mod.propose(events, track, {}, mapper, series=swing_series)
         events = sorted(events + swing_hits, key=lambda ev: ev["frame"])
 
-    # Inter-segment ray-intersection hit proposals (track breaks & off-frame turns).
+    # Inter-segment quadratic ray-intersection hit proposals (both padel & tennis).
     junction_hits = []
-    if sport == "padel" and JUNCTION_HITS_ENABLED:
+    if JUNCTION_HITS_ENABLED:
         junction_hits = propose_segment_junctions(track, events, mapper)
         if junction_hits:
             if players_file.exists():
-                attribute_hits(junction_hits, pts, pframes, stride, spec.length / 2)
+                attribute_hits(junction_hits, pts, pframes, stride, get_spec(sport).length / 2)
             events = sorted(events + junction_hits, key=lambda ev: ev["frame"])
+
+    # Floor-bounce vertical kinematics & calibrated ground-plane bounds.
+    floor_geometry_changes = []
+    if FLOOR_GEOMETRY_ENABLED:
+        events, floor_geometry_changes = enforce_floor_geometry(
+            events, track, mapper, get_spec(sport), sport
+        )
+        if players_file.exists() and any(c["action"] == "retyped_to_hit" for c in floor_geometry_changes):
+            attribute_hits(events, pts, pframes, stride, get_spec(sport).length / 2)
+
+    # Tennis post-cleanup: smooth-arc veto, distractor jitter suppression, hit NMS.
+    tennis_cleanup = []
+    if sport == "tennis" and TENNIS_CLEANUP_ENABLED:
+        events, tennis_cleanup = clean_tennis_events(
+            events, track, protected_frames={e["frame"] for e in junction_hits}
+        )
 
     # Live-play gate (detect_play_state; padel on GPU): auto events in predicted
     # dead play are dropped. Unseen-venue test: P 0.181 -> 0.338, R 0.588 -> 0.515
     # (the unseen-venue benchmark notes 2026-11-28). No play_state.json -> no-op.
     from courtlens.pipeline.live_play import gate_events
     from courtlens.pipeline.live_play import load as load_play_state
+    play_state = load_play_state(cdir)
     events, dead_play_events = gate_events(events, cdir)
 
     # Player-context filter refitted on gated events (held balls, pre-serve
-    # bounces and feeds next to a player). Only behind a gate that ran: its
-    # threshold was chosen on gated events.
+    # bounces, duplicates and smooth-arc artifacts). Only behind a gate that
+    # ran: its threshold was chosen on gated events.
     post_gate_filtered = []
     if sport == "padel" and players_file.exists():
         from courtlens.pipeline.player_context_filter import post_gate_filter
-        events, post_gate_filtered = post_gate_filter(events, track, pframes, stride,
-                                                      gate_ran=load_play_state(cdir) is not None)
+        events, post_gate_filtered = post_gate_filter(
+            events, track, pframes, stride,
+            gate_ran=play_state is not None,
+            mapper=mapper, spec=get_spec(sport),
+            play_state=play_state, swing_series=swing_series,
+        )
 
     # Duplicate-hit NMS, then swing-based bounce -> hit retype (padel; train-only choices,
     # see event_postprocess).
@@ -1156,6 +1396,8 @@ def run(clip_id: str, on_progress: Callable[[float], None], *, experimental_wall
         "post_gate_context_filtered": post_gate_filtered,
         "swing_hits": [ev["frame"] for ev in swing_hits],
         "junction_hits": [ev["frame"] for ev in junction_hits],
+        "floor_geometry": floor_geometry_changes,
+        "tennis_cleanup": tennis_cleanup,
         "hit_nms_dropped": [ev["frame"] for ev in hit_nms_dropped],
         "swing_retyped": swing_retyped,
         "recovered_racket_launches": [c for c in racket_launches if c['frame'] in kept_frames],

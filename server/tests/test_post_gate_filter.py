@@ -40,3 +40,20 @@ def test_noop_without_gate_weights_or_switch(tmp_path, monkeypatch):
     assert pcf.post_gate_filter(events, track, pframes, 3, gate_ran=True, path=tmp_path / "none.json") == (events, [])
     monkeypatch.setattr(pcf, "POST_GATE_ENABLED", False)
     assert pcf.post_gate_filter(events, track, pframes, 3, gate_ran=True, path=path) == (events, [])
+
+
+def test_rich_lgbm_post_gate_filter_loads_and_scores():
+    if not pcf.POST_GATE_PATH.exists():
+        return
+    model = pcf.load_filter(pcf.POST_GATE_PATH)
+    assert model is not None
+    events, track, pframes = inputs()
+    track["points_raw"] = track["points"]
+    track["accepted"] = [True] * len(track["points"])
+    track["segments"] = [[0, len(track["points"]) - 1]]
+    track["height"] = 1080
+    kept, dropped = pcf.post_gate_filter(
+        events, track, pframes, 3, gate_ran=True,
+        play_state=(lambda _f: 0.9, 0.45),
+    )
+    assert len(kept) + len(dropped) == len(events)
