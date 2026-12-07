@@ -11,6 +11,7 @@ dependencies = [
     "pydantic>=2.7",
     "numpy>=1.26",
     "opencv-python-headless>=4.10",
+    "pillow>=10.0",  # overlay text + panels in the effects render
     "rfdetr>=1.8.3",
 ]
 

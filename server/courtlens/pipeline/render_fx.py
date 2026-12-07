@@ -1,4 +1,5 @@
-"""render_fx stage: trail + hit impact rings + speed labels -> render_fx.mp4."""
+"""render_fx stage: pose + ball trail + event impacts + speed/call chips +
+minimap + scoreboard -> render_fx.mp4."""
 
 import json
 from typing import Callable
@@ -88,7 +89,8 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
     timeline = score_timeline([r.winner for r in rallies],
                               golden_point=clip.golden_point, best_of=clip.best_of)
     scoreboard = ScoreboardDrawer(
-        [{"end_frame": r.end_frame} for r in rallies], timeline, track["width"]
+        [{"end_frame": r.end_frame, "winner": r.winner} for r in rallies],
+        timeline, track["width"], fps=track["fps"],
     )
     spec = get_spec(sport)
     minimap = MinimapPip(
@@ -99,7 +101,7 @@ def run(clip_id: str, on_progress: Callable[[float], None]) -> dict:
             if ev.type == "floor_bounce"
         ],
         track["width"], track["height"],
-        sport=sport,
+        sport=sport, fps=track["fps"],
     )
 
     def draw(frame: np.ndarray, idx: int) -> np.ndarray:

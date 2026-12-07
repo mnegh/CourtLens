@@ -249,9 +249,9 @@ def test_saved_scoring_settings_drive_api_and_render(env, monkeypatch):
     assert data["final"]["points"]["near"] == "Ad"
     captured = []
     original = render_fx.ScoreboardDrawer
-    def capture(rs, timeline, width):
+    def capture(rs, timeline, width, **kw):
         captured.extend(timeline)
-        return original(rs, timeline, width)
+        return original(rs, timeline, width, **kw)
     monkeypatch.setattr(render_fx, "ScoreboardDrawer", capture)
     monkeypatch.setattr(render_fx, "render_video", lambda *_: None)
     worker._run_job(worker._claim_next_job())
